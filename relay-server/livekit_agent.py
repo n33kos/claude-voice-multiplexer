@@ -15,7 +15,6 @@ import asyncio
 import collections
 import gc
 import io
-import json
 import re
 import struct
 import time
@@ -23,34 +22,6 @@ from typing import Optional
 
 import numpy as np
 from livekit import api, rtc
-
-
-_VMUXD_SOCKET_PATH = "/tmp/vmuxd.sock"
-
-
-async def _daemon_inject_text(session_id: str, text: str) -> bool:
-    """Send inject-text IPC to vmuxd. Returns True on success."""
-    writer = None
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_unix_connection(_VMUXD_SOCKET_PATH), timeout=3.0
-        )
-        cmd = {"cmd": "inject-text", "session_id": session_id, "text": text}
-        writer.write((json.dumps(cmd) + "\n").encode())
-        await writer.drain()
-        line = await asyncio.wait_for(reader.readline(), timeout=5.0)
-        resp = json.loads(line.decode().strip())
-        return bool(resp.get("ok"))
-    except Exception as e:
-        print(f"[daemon-ipc] inject-text failed: {e}")
-        return False
-    finally:
-        if writer is not None:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
 
 import audio as audio_pipeline
 from speech_stream import BYTES_PER_SAMPLE, SpeechEmitter
@@ -253,7 +224,7 @@ IDLE_DEBOUNCE_S = 0.25
 class SessionRoom:
     """Per-session LiveKit room with its own audio pipeline and state machine."""
 
-    def __init__(self, session_id: str, room_name: str, registry, notify_status_fn, notify_transcript_fn, notify_client_event_fn=None, metadata_store=None, notify_client_audio_fn=None):
+    def __init__(self, session_id: str, room_name: str, registry, notify_status_fn, notify_transcript_fn, notify_client_event_fn=None, metadata_store=None, notify_client_audio_fn=None, deliver_text_fn=None):
         self.session_id = session_id
         self.room_name = room_name
         self.registry = registry
@@ -265,6 +236,9 @@ class SessionRoom:
         self.notify_client_event_fn = notify_client_event_fn
         # Binary TTS audio frames for clients that subscribed (speech_stream.py).
         self.notify_client_audio_fn = notify_client_audio_fn
+        # Sends the user's transcribed words to Claude (server._deliver_text:
+        # through the session's bridge, or the daemon for older sessions).
+        self.deliver_text_fn = deliver_text_fn
         # User-facing renames live in metadata_store (display_name).
         # Registry.name is the folder-derived default. Voice fuzzy match
         # prefers display_name when present.
@@ -288,6 +262,12 @@ class SessionRoom:
         self._is_speaking = False
         self._waiting_for_response = False
         self._speaking_ended_at: float = 0.0
+        # True from speech onset until the utterance is handed to Whisper.
+        # Clients keep the mic open while it's set, whatever Claude is doing,
+        # so a tool call mid-sentence can't cut the user off.
+        self._user_speaking = False
+        # Utterances being transcribed (kept referenced until they finish).
+        self._utterance_tasks: set[asyncio.Task] = set()
 
         # Status state machine
         self._current_state: str = "idle"
@@ -521,18 +501,42 @@ class SessionRoom:
         silence_ms = 0
         speech_start_time = None
         _frame_logged = False
+        frames = stream.__aiter__()
 
         try:
-            async for event in stream:
-                if not self._running:
-                    break
+            while self._running:
+                # Mid-utterance, a gap in frames (the client muted or dropped
+                # its track) ends the utterance like silence does, so what was
+                # said is transcribed rather than held until the mic returns.
+                if speech_detected:
+                    gap_s = max(get_setting("silence_threshold_ms") / 1000.0, 0.5) + 0.5
+                    try:
+                        event = await asyncio.wait_for(frames.__anext__(), timeout=gap_s)
+                    except asyncio.TimeoutError:
+                        print(f"[room:{self.room_name}] No audio for {gap_s:.1f}s mid-utterance, transcribing")
+                        await self._finish_utterance(participant)
+                        speech_detected = False
+                        consecutive_speech = 0
+                        silence_ms = 0
+                        speech_start_time = None
+                        continue
+                    except StopAsyncIteration:
+                        break
+                else:
+                    try:
+                        event = await frames.__anext__()
+                    except StopAsyncIteration:
+                        break
 
-                if self._waiting_for_response:
-                    continue
-                if time.time() - self._speaking_ended_at < ECHO_COOLDOWN_S:
-                    continue
-                if time.time() - self._idle_entered_at < IDLE_DEBOUNCE_S:
-                    continue
+                # These gates only keep a new utterance from starting; one the
+                # user is already speaking always finishes.
+                if not speech_detected:
+                    if self._waiting_for_response:
+                        continue
+                    if time.time() - self._speaking_ended_at < ECHO_COOLDOWN_S:
+                        continue
+                    if time.time() - self._idle_entered_at < IDLE_DEBOUNCE_S:
+                        continue
 
                 frame = event.frame
                 # Copy frame data into a compact numpy array.  Using
@@ -545,7 +549,10 @@ class SessionRoom:
                 # heard.  VAD needs a few frames of speech before we trust
                 # it — spurious RMS spikes from the TTS itself would cause
                 # self-cancellation otherwise.
-                if self._is_speaking:
+                if self._is_speaking and speech_detected:
+                    # Claude started speaking over the user: the user wins.
+                    await self.cancel_tts()
+                elif self._is_speaking:
                     if self._detect_speech(samples, frame.sample_rate):
                         consecutive_speech += 1
                         if consecutive_speech >= _SPEECH_ONSET_FRAMES:
@@ -576,6 +583,7 @@ class SessionRoom:
                         self._audio_buffer.extend(self._preroll_buffer)
                         self._preroll_buffer.clear()
                         print(f"[room:{self.room_name}] Speech detected from {participant.identity}")
+                        await self._set_user_speaking(True)
                     else:
                         self._audio_buffer.append(samples)
                     silence_ms = 0
@@ -591,11 +599,7 @@ class SessionRoom:
                 if len(self._audio_buffer) > _MAX_AUDIO_BUFFER_FRAMES:
                     print(f"[room:{self.room_name}] Buffer overflow ({len(self._audio_buffer)} frames), "
                           f"force-transcribing")
-                    try:
-                        await self._handle_utterance(participant)
-                    except Exception as e:
-                        print(f"[room:{self.room_name}] Error in force-flush transcription: {e}")
-                    self._clear_audio_buffer()
+                    await self._finish_utterance(participant)
                     speech_detected = False
                     consecutive_speech = 0
                     silence_ms = 0
@@ -624,18 +628,26 @@ class SessionRoom:
                     if timed_out or silence_ended:
                         reason = "timeout" if timed_out else "silence"
                         print(f"[room:{self.room_name}] End of speech ({speech_duration:.1f}s, {reason}), transcribing...")
-                        try:
-                            await self._handle_utterance(participant)
-                        except Exception as e:
-                            print(f"[room:{self.room_name}] Error handling utterance: {e}")
-
-                        self._clear_audio_buffer()
+                        await self._finish_utterance(participant)
                         speech_detected = False
                         consecutive_speech = 0
                         silence_ms = 0
                         speech_start_time = None
         finally:
+            # The stream ended (track unpublished, participant left) mid-
+            # utterance: transcribe what was captured instead of dropping it.
+            if speech_detected and self._audio_buffer and self._running:
+                print(f"[room:{self.room_name}] Audio stream ended mid-utterance, transcribing")
+                try:
+                    await asyncio.shield(self._finish_utterance(participant))
+                except BaseException as e:
+                    print(f"[room:{self.room_name}] Could not transcribe cut-off utterance: {e}")
             self._clear_audio_buffer()
+            if self._user_speaking:
+                try:
+                    await self._set_user_speaking(False)
+                except BaseException:
+                    pass
             # Close the native AudioStream to release C++ decoder/buffer
             # resources.  Without this, each reconnecting participant leaks
             # the entire native audio pipeline (~MBs of codec state).
@@ -643,6 +655,42 @@ class SessionRoom:
                 await stream.aclose()
             except Exception as e:
                 print(f"[room:{self.room_name}] Error closing audio stream: {e}")
+
+    async def _finish_utterance(self, participant: rtc.RemoteParticipant):
+        """Transcribe the buffered utterance, then give the floor back.
+
+        Runs as its own task, shielded: the speaker disconnecting (which
+        cancels the audio stream task) must not lose what they just said.
+        """
+        task = asyncio.create_task(self._transcribe_and_release(participant))
+        self._utterance_tasks.add(task)
+        task.add_done_callback(self._utterance_tasks.discard)
+        await asyncio.shield(task)
+
+    async def _transcribe_and_release(self, participant: rtc.RemoteParticipant):
+        try:
+            await self._handle_utterance(participant)
+        except Exception as e:
+            print(f"[room:{self.room_name}] Error handling utterance: {e}")
+        finally:
+            self._clear_audio_buffer()
+            await self._set_user_speaking(False)
+
+    async def _set_user_speaking(self, speaking: bool):
+        """Tell clients whether the user holds the floor (see _user_speaking)."""
+        if self._user_speaking == speaking:
+            return
+        self._user_speaking = speaking
+        if self.notify_client_event_fn:
+            try:
+                await self.notify_client_event_fn(self.session_id, {
+                    "type": "user_speaking",
+                    "session_id": self.session_id,
+                    "speaking": speaking,
+                    "ts": time.time(),
+                })
+            except Exception:
+                pass
 
     def _detect_speech(self, samples: np.ndarray, sample_rate: int) -> bool:
         """Detect speech using WebRTC VAD on raw audio frames.
@@ -675,13 +723,9 @@ class SessionRoom:
         all_audio = np.concatenate(self._audio_buffer)
         self._clear_audio_buffer()
 
-        # Resample from 48kHz to 16kHz for Whisper
+        # Resample from 48kHz to 16kHz for Whisper, off the event loop.
         if LIVEKIT_INPUT_RATE != STT_SAMPLE_RATE:
-            from scipy import signal as scipy_signal
-            all_audio = scipy_signal.resample(
-                all_audio.astype(np.float64),  # float64 avoids int16 precision loss
-                int(len(all_audio) * STT_SAMPLE_RATE / LIVEKIT_INPUT_RATE),
-            ).astype(np.int16)
+            all_audio = await asyncio.to_thread(_resample, all_audio, LIVEKIT_INPUT_RATE, STT_SAMPLE_RATE)
 
         duration_s = len(all_audio) / STT_SAMPLE_RATE
         print(f"[room:{self.room_name}] Sending {duration_s:.1f}s of audio to Whisper")
@@ -748,19 +792,18 @@ class SessionRoom:
             except Exception:
                 pass
 
-        # Forward transcription to Claude session via tmux send-keys.  The
-        # daemon types the text into the tmux pane and presses Enter, so
-        # Claude Code's TUI handles it exactly like a human typing.
+        # Forward the transcription to Claude (bridge plugin, or the
+        # daemon's tmux paste for sessions without one).
         try:
-            ok = await _daemon_inject_text(self.session_id, text)
+            ok = bool(self.deliver_text_fn) and await self.deliver_text_fn(self.session_id, text, "voice")
             if ok:
-                print(f"[room:{self.room_name}] Injected text to session '{session.name}'")
+                print(f"[room:{self.room_name}] Delivered text to session '{session.name}'")
                 self._waiting_for_response = True
                 await self._notify_status("thinking")
             else:
-                print(f"[room:{self.room_name}] inject-text failed; session may not be registered")
+                print(f"[room:{self.room_name}] Text delivery failed; session may not be registered")
         except Exception as e:
-            print(f"[room:{self.room_name}] Failed to inject transcription: {e}")
+            print(f"[room:{self.room_name}] Failed to deliver transcription: {e}")
 
     async def handle_claude_response(self, text: str, message_id: Optional[str] = None):
         """Queue a text response for serialized TTS playback."""
@@ -1037,6 +1080,13 @@ class SessionRoom:
         self._current_activity = None
         await self._notify_status("idle")
 
+    async def handle_turn_start(self):
+        """Claude started a turn (the bridge saw it): Claude has the floor."""
+        if self._current_state in ("thinking", "speaking"):
+            return
+        self._waiting_for_response = True
+        await self._notify_status("thinking")
+
     async def handle_text_message(self):
         """Called when a text message is sent — set status to thinking."""
         self._waiting_for_response = True
@@ -1110,7 +1160,7 @@ class SessionRoom:
 class RelayAgent:
     """Manages per-session LiveKit rooms."""
 
-    def __init__(self, registry, broadcast_fn, notify_status_fn=None, notify_transcript_fn=None, notify_client_event_fn=None, metadata_store=None, notify_client_audio_fn=None):
+    def __init__(self, registry, broadcast_fn, notify_status_fn=None, notify_transcript_fn=None, notify_client_event_fn=None, metadata_store=None, notify_client_audio_fn=None, deliver_text_fn=None):
         self.registry = registry
         self.broadcast_fn = broadcast_fn
         self.notify_status_fn = notify_status_fn
@@ -1118,6 +1168,7 @@ class RelayAgent:
         self.notify_client_event_fn = notify_client_event_fn
         self.notify_client_audio_fn = notify_client_audio_fn
         self.metadata_store = metadata_store
+        self.deliver_text_fn = deliver_text_fn
         self._rooms: dict[str, SessionRoom] = {}  # session_id → SessionRoom
 
     async def add_session(self, session_id: str, room_name: str):
@@ -1134,6 +1185,7 @@ class RelayAgent:
             notify_client_event_fn=self.notify_client_event_fn,
             metadata_store=self.metadata_store,
             notify_client_audio_fn=self.notify_client_audio_fn,
+            deliver_text_fn=self.deliver_text_fn,
         )
         self._rooms[session_id] = room
         await room.start()
@@ -1160,6 +1212,11 @@ class RelayAgent:
         if room:
             await room.handle_claude_listening()
 
+    async def handle_turn_start(self, session_id: str):
+        room = self._rooms.get(session_id)
+        if room:
+            await room.handle_turn_start()
+
     async def handle_text_message(self, session_id: str, text: str, caller: str):
         room = self._rooms.get(session_id)
         if room:
@@ -1181,6 +1238,16 @@ class RelayAgent:
         """Stop all rooms."""
         for session_id in list(self._rooms.keys()):
             await self.remove_session(session_id)
+
+
+def _resample(samples: np.ndarray, from_rate: int, to_rate: int) -> np.ndarray:
+    """Polyphase resampling: linear time, where an FFT resample of an
+    awkward length can take seconds."""
+    from math import gcd
+    from scipy import signal as scipy_signal
+    g = gcd(from_rate, to_rate)
+    out = scipy_signal.resample_poly(samples.astype(np.float64), to_rate // g, from_rate // g)
+    return np.clip(out, -32768, 32767).astype(np.int16)
 
 
 def _to_wav(samples: np.ndarray, sample_rate: int) -> bytes:

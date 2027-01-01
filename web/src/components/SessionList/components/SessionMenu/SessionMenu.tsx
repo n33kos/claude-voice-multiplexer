@@ -48,6 +48,8 @@ export function SessionMenu({
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  // Older relays send no capability list: everything is allowed.
+  const can = (c: string) => !session.capabilities || (session.capabilities as string[]).includes(c);
 
   function handleOpenChange(nextOpen: boolean) {
     setOpen(nextOpen);
@@ -253,6 +255,7 @@ export function SessionMenu({
               >
                 Clear transcripts
               </DropdownMenu.Item>
+              {session.online && can("clear") && (
               <DropdownMenu.Item
                 className={styles.MenuItem}
                 onSelect={() => {
@@ -269,6 +272,8 @@ export function SessionMenu({
               >
                 Clear context
               </DropdownMenu.Item>
+              )}
+              {session.online && can("compact") && (
               <DropdownMenu.Item
                 className={styles.MenuItem}
                 onSelect={() => {
@@ -285,7 +290,11 @@ export function SessionMenu({
               >
                 Compact
               </DropdownMenu.Item>
-              <DropdownMenu.Separator className={styles.Divider} />
+              )}
+              {(can("restart") || can("hard_interrupt") || can("kill")) && (
+                <DropdownMenu.Separator className={styles.Divider} />
+              )}
+              {can("restart") && (
               <DropdownMenu.Item
                 className={styles.MenuItem}
                 onSelect={() =>
@@ -298,6 +307,8 @@ export function SessionMenu({
               >
                 Respawn
               </DropdownMenu.Item>
+              )}
+              {session.online && can("hard_interrupt") && (
               <DropdownMenu.Item
                 className={styles.MenuItem}
                 onSelect={() =>
@@ -306,6 +317,8 @@ export function SessionMenu({
               >
                 Hard interrupt
               </DropdownMenu.Item>
+              )}
+              {session.online && can("kill") && (
               <DropdownMenu.Item
                 className={styles.DeleteItem}
                 onSelect={() =>
@@ -314,6 +327,10 @@ export function SessionMenu({
               >
                 Kill session
               </DropdownMenu.Item>
+              )}
+              {session.online && !session.managed && (
+                <div className={styles.MenuNote}>Started outside vmux: kill and restart it from its own terminal.</div>
+              )}
 
               {!session.online && (
                 <DropdownMenu.Item

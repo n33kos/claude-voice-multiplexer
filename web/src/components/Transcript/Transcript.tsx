@@ -5,6 +5,7 @@ import hljs from "highlight.js/lib/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { sessionHue } from "../../utils/sessionHue";
+import { useStickToBottom } from "../../hooks/useStickToBottom";
 import type { TranscriptProps } from "./Transcript.types";
 import { TaskListPanel } from "../TaskListPanel/TaskListPanel";
 import { SessionPRList } from "../SessionPRList/SessionPRList";
@@ -569,15 +570,13 @@ const ActivityRow = memo(function ActivityRow({ entry, isLatest, onCaptureTermin
 });
 
 export function Transcript({ entries, tasks, prs, cwd, sessionId, hueOverride, onSendText, onAnswerQuestion, onAnswerPermission, onCaptureTerminal }: TranscriptProps & { onCaptureTerminal?: () => void }) {
-  const endRef = useRef<HTMLDivElement>(null);
   const hue = hueOverride != null ? hueOverride : (sessionId ? sessionHue(sessionId) : null);
   const sendButtonStyle = hue !== null ? { backgroundColor: `hsla(${hue}, 55%, 40%, 0.9)` } : undefined;
 
-  // Streamed messages grow in place, so also follow the last entry's length.
+  // Follow new messages only while the user is at the bottom; streamed
+  // messages grow in place, so the last entry's length counts too.
   const lastTextLength = entries[entries.length - 1]?.text.length ?? 0;
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "instant" });
-  }, [entries.length, lastTextLength]);
+  const { ref: scrollRef, hasNew, isPinned, jumpToBottom } = useStickToBottom(entries.length, lastTextLength, sessionId);
 
   // Multi-question AskUserQuestion arrives as N broadcasts up-front, but the
   // terminal-side picker is strictly sequential.  Hide questions whose prior
@@ -627,7 +626,7 @@ export function Transcript({ entries, tasks, prs, cwd, sessionId, hueOverride, o
   return (
     <div data-component="Transcript" className={styles.Root}>
       <div className={styles.GradientFade} />
-      <div className={styles.ScrollContainer}>
+      <div ref={scrollRef} className={styles.ScrollContainer}>
         {(() => {
           const groups = groupEntries(entries, hiddenEntries);
           return groups.map((g, gi) => {
@@ -672,8 +671,22 @@ export function Transcript({ entries, tasks, prs, cwd, sessionId, hueOverride, o
         })()}
         {taskPanel}
         {prPanel}
-        <div ref={endRef} />
       </div>
+      {!isPinned && (
+        <div className={styles.JumpAnchor}>
+        <button
+          type="button"
+          className={classNames(styles.JumpToBottom, { [styles.JumpToBottomNew]: hasNew })}
+          onClick={jumpToBottom}
+          aria-label={hasNew ? "New messages, scroll to bottom" : "Scroll to bottom"}
+        >
+          {hasNew ? "New messages" : "Back to bottom"}
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth={2} aria-hidden>
+            <path d="M2 4 L6 8 L10 4" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+        </div>
+      )}
       {onSendText && <MessageInputBar onSendText={onSendText} sendButtonStyle={sendButtonStyle} />}
     </div>
   );
@@ -757,6 +770,7 @@ function renderEntry(
               {answered === "allow" && "Allowed once."}
               {answered === "allow_always" && "Allowed for the rest of this session."}
               {answered === "deny" && "Denied."}
+              {answered === "elsewhere" && "Answered in the terminal."}
             </p>
           )}
         </div>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { RelayClient } from "@vmux/client";
 import type {
+  SessionCapability,
   ConnectedClient,
   PermissionChoice,
   PREntry,
@@ -59,6 +60,10 @@ export interface DisplaySession {
   voice_override?: string; // per-session Kokoro voice (server-side only)
   health?: SessionHealth; // daemon-reported health (nil = not daemon-managed)
   daemon_managed?: boolean; // true if managed by vmuxd
+  /** false for a Claude the user started by hand (vmux can't kill, restart or show its terminal). */
+  managed: boolean;
+  /** What the relay can do in this session (see sessionCan); absent = everything. */
+  capabilities?: SessionCapability[];
 }
 
 function makeRoomName(sessionId: string): string {
@@ -142,6 +147,9 @@ function mergeDisplaySessions(
           serverHueOverrides.get(p.session_id) ?? p.hue_override,
         voice_override: serverVoiceOverrides.get(p.session_id),
         daemon_managed: p.daemon_managed,
+        managed: p.managed ?? true,
+        // Offline: only respawning (managed) or deleting make sense.
+        capabilities: p.managed === false ? [] : ["restart"],
       });
     }
   }
@@ -167,6 +175,8 @@ function mergeDisplaySessions(
       voice_override: serverVoiceOverrides.get(s.session_id),
       health: s.health,
       daemon_managed: s.daemon_managed,
+      managed: s.managed ?? true,
+      capabilities: s.capabilities,
     });
   }
 
@@ -232,6 +242,7 @@ export function useRelay(authenticated: boolean = true) {
         display_name: overrides?.display_name,
         hue_override: overrides?.hue_override,
         daemon_managed: s.daemon_managed,
+        managed: s.managed ?? true,
       });
     }
     // Also update local persisted state so merge is correct
@@ -248,6 +259,7 @@ export function useRelay(authenticated: boolean = true) {
           display_name: existing?.display_name,
           hue_override: existing?.hue_override,
           daemon_managed: s.daemon_managed,
+          managed: s.managed ?? true,
         });
       }
       return Array.from(persistedMap.values());
@@ -444,6 +456,8 @@ export function useRelay(authenticated: boolean = true) {
     prLists: state.prLists,
     status: state.status,
     agentStatus: state.agentStatus,
+    userSpeaking: state.userSpeaking,
+    usage: state.usage,
     disableAutoListenSeq: state.disableAutoListenSeq,
     terminalSnapshot: state.terminalSnapshot,
     terminalSnapshotLoading: state.terminalSnapshotLoading,

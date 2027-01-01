@@ -303,7 +303,7 @@ describe("commands", () => {
       );
     }
     act(() => hook.result.current.answerQuestion("s1", 0, "a", 1000, true));
-    expect(ws.sentJson).toContainEqual({ type: "answer_question", session_id: "s1", option_index: 0, submit_after: true });
+    expect(ws.sentJson).toContainEqual({ type: "answer_question", session_id: "s1", option_index: 0, submit_after: true, label: "a", question_index: 0 });
     const qs = hook.result.current.transcript;
     expect(qs[0].answered).toEqual({ optionIndex: 0, label: "a" });
     expect(qs[1].answered).toBeUndefined();

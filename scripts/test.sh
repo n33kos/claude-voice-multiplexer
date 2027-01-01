@@ -19,4 +19,7 @@ echo "== relay: unit + contract tests"
 echo "== web + client SDK (web/sdk)"
 (cd "$ROOT/web" && npx vitest run) || status=1
 
+echo "== plugin: manifest + bridge hooks module"
+(cd "$ROOT" && claude plugin validate . | tail -1) || status=1
+
 exit $status

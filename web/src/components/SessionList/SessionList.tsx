@@ -121,6 +121,7 @@ export function SessionList({
   onCompact,
 }: SessionListProps) {
   const [showNewSession, setShowNewSession] = useState(false);
+  const [othersOpen, setOthersOpen] = useState(false);
   const overlayRef = useRef<HTMLDivElement>(null);
   const headerRowRef = useRef<HTMLDivElement>(null);
 
@@ -188,96 +189,12 @@ export function SessionList({
       connectedSession.session_name
     : null;
 
-  return (
-    <div
-      data-component="SessionList"
-      className={classNames(styles.Root, {
-        [styles.RootFull]: !connectedSessionId,
-      })}
-    >
-      <div className={styles.HeaderRow} ref={headerRowRef}>
-        <button
-          onClick={onToggleExpanded}
-          className={styles.HeaderBar}
-          style={
-            connectedSession
-              ? {
-                  borderLeftColor: `hsla(${connectedSession.hue_override ?? sessionHue(connectedSession.session_id)}, 70%, 55%, 0.7)`,
-                }
-              : undefined
-          }
-        >
-          <div className={styles.HeaderLeft}>
-            {connectedSession ? (
-              <span className={styles.SessionName}>
-                {connectedSessionDisplayName}
-              </span>
-            ) : (
-              <span className={styles.PlaceholderText}>Select a session</span>
-            )}
-          </div>
-          <div className={styles.HeaderRight}>
-            {unreadSessions.size > 0 && (
-              <span className={styles.UnreadDotsContainer}>
-                {/* Most recent unread sessions sorted by last_interaction desc.
-                    Render oldest first (leftmost/bottom z), newest last (rightmost/top z). */}
-                {[...sessions]
-                  .filter((s) => unreadSessions.has(s.session_id))
-                  .sort(
-                    (a, b) =>
-                      (a.last_interaction ?? 0) - (b.last_interaction ?? 0),
-                  )
-                  .map((s, i, arr) => {
-                    const h = s.hue_override ?? sessionHue(s.session_id);
-                    const isTop = i === arr.length - 1;
-                    return (
-                      <span
-                        key={s.session_id}
-                        className={styles.UnreadDotStacked}
-                        style={{
-                          backgroundColor: `hsla(${h}, 70%, 55%, 1)`,
-                        }}
-                      >
-                        {isTop && (
-                          <span className={styles.UnreadCount}>
-                            {unreadSessions.size}
-                          </span>
-                        )}
-                      </span>
-                    );
-                  })}
-              </span>
-            )}
-            <ChevronIcon expanded={expanded} />
-          </div>
-        </button>
-        <button
-          className={styles.NewSessionButton}
-          onClick={(e) => {
-            e.stopPropagation();
-            setShowNewSession(true);
-          }}
-          title="Spawn new Claude session"
-        >
-          +
-        </button>
-      </div>
+  // Sessions vmux started come first; ones started by hand sit in a
+  // collapsed group (they can't be killed, restarted or shown in the terminal).
+  const managedSessions = sessions.filter((s) => s.managed !== false || s.session_id === connectedSessionId);
+  const otherSessions = sessions.filter((s) => s.managed === false && s.session_id !== connectedSessionId);
 
-      {showNewSession && (
-        <NewSessionDialog
-          onSpawn={onSpawnSession}
-          onClose={() => setShowNewSession(false)}
-        />
-      )}
-
-      {expanded && (
-        <div ref={overlayRef} className={styles.OverlayPanel}>
-          <div
-            className={classNames(styles.ExpandedList, {
-              [styles.ExpandedListFull]: !connectedSessionId,
-            })}
-          >
-            {sessions.map((session) => {
+  const renderCard = (session: (typeof sessions)[number]) => {
               const isConnected =
                 session.session_id === connectedSessionId &&
                 !!connectedSessionId;
@@ -370,7 +287,111 @@ export function SessionList({
                   </div>
                 </div>
               );
+  };
+
+  return (
+    <div
+      data-component="SessionList"
+      className={classNames(styles.Root, {
+        [styles.RootFull]: !connectedSessionId,
+      })}
+    >
+      <div className={styles.HeaderRow} ref={headerRowRef}>
+        <button
+          onClick={onToggleExpanded}
+          className={styles.HeaderBar}
+          style={
+            connectedSession
+              ? {
+                  borderLeftColor: `hsla(${connectedSession.hue_override ?? sessionHue(connectedSession.session_id)}, 70%, 55%, 0.7)`,
+                }
+              : undefined
+          }
+        >
+          <div className={styles.HeaderLeft}>
+            {connectedSession ? (
+              <span className={styles.SessionName}>
+                {connectedSessionDisplayName}
+              </span>
+            ) : (
+              <span className={styles.PlaceholderText}>Select a session</span>
+            )}
+          </div>
+          <div className={styles.HeaderRight}>
+            {unreadSessions.size > 0 && (
+              <span className={styles.UnreadDotsContainer}>
+                {/* Most recent unread sessions sorted by last_interaction desc.
+                    Render oldest first (leftmost/bottom z), newest last (rightmost/top z). */}
+                {[...sessions]
+                  .filter((s) => unreadSessions.has(s.session_id))
+                  .sort(
+                    (a, b) =>
+                      (a.last_interaction ?? 0) - (b.last_interaction ?? 0),
+                  )
+                  .map((s, i, arr) => {
+                    const h = s.hue_override ?? sessionHue(s.session_id);
+                    const isTop = i === arr.length - 1;
+                    return (
+                      <span
+                        key={s.session_id}
+                        className={styles.UnreadDotStacked}
+                        style={{
+                          backgroundColor: `hsla(${h}, 70%, 55%, 1)`,
+                        }}
+                      >
+                        {isTop && (
+                          <span className={styles.UnreadCount}>
+                            {unreadSessions.size}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })}
+              </span>
+            )}
+            <ChevronIcon expanded={expanded} />
+          </div>
+        </button>
+        <button
+          className={styles.NewSessionButton}
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowNewSession(true);
+          }}
+          title="Spawn new Claude session"
+        >
+          +
+        </button>
+      </div>
+
+      {showNewSession && (
+        <NewSessionDialog
+          onSpawn={onSpawnSession}
+          onClose={() => setShowNewSession(false)}
+        />
+      )}
+
+      {expanded && (
+        <div ref={overlayRef} className={styles.OverlayPanel}>
+          <div
+            className={classNames(styles.ExpandedList, {
+              [styles.ExpandedListFull]: !connectedSessionId,
             })}
+          >
+            {managedSessions.map(renderCard)}
+            {otherSessions.length > 0 && (
+              <button
+                type="button"
+                className={styles.GroupHeader}
+                onClick={() => setOthersOpen((o) => !o)}
+                aria-expanded={othersOpen}
+              >
+                <ChevronIcon expanded={othersOpen} />
+                Other sessions
+                <span className={styles.GroupCount}>{otherSessions.length}</span>
+              </button>
+            )}
+            {othersOpen && otherSessions.map(renderCard)}
           </div>
         </div>
       )}

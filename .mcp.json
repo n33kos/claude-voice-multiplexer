@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "voice-multiplexer": {
-      "type": "sse",
-      "url": "http://localhost:3100/mcp/sse"
-    }
-  }
-}

@@ -14,6 +14,7 @@ export interface PersistedSession {
   display_name?: string    // user-set override
   hue_override?: number    // user-set color hue (0-360), overrides deterministic hue
   daemon_managed?: boolean // true if managed by vmuxd
+  managed?: boolean        // false for a Claude vmux didn't start
 }
 
 function openDB(): Promise<IDBDatabase> {

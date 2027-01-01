@@ -7,6 +7,9 @@ from typing import Optional
 
 from config import SESSION_TIMEOUT
 
+# A bridge long-polls about every 25 s; three missed polls means it's gone.
+BRIDGE_TIMEOUT = 90.0
+
 
 def make_room_name(session_id: str) -> str:
     """Derive a LiveKit room name from a session ID (hash of CWD).
@@ -28,6 +31,16 @@ class Session:
     created_at: float = field(default_factory=time.time)
     last_heartbeat: float = field(default_factory=time.time)
     connected_clients: dict[str, str] = field(default_factory=dict)  # client_id → device_name
+    # True when vmuxd spawned the session in tmux (kill/restart/terminal
+    # work); False for a Claude started by hand that the bridge plugin
+    # connected.
+    managed: bool = True
+    # Live bridge plugin for this session (see bridge.py), or None for a
+    # session only the daemon knows about.
+    bridge_id: Optional[str] = None
+    bridge_seen_at: float = 0.0
+    # Latest facts the bridge reported: model, model options, usage.
+    info: dict = field(default_factory=dict)
 
     @property
     def room_name(self) -> str:
@@ -36,6 +49,27 @@ class Session:
     @property
     def is_stale(self) -> bool:
         return time.time() - self.last_heartbeat > SESSION_TIMEOUT
+
+    @property
+    def has_bridge(self) -> bool:
+        return self.bridge_id is not None and time.time() - self.bridge_seen_at < BRIDGE_TIMEOUT
+
+    @property
+    def capabilities(self) -> list[str]:
+        """What this session can do, so clients show only working actions.
+
+        Actions through the bridge need the plugin connected; the rest need
+        the tmux pane vmuxd owns.
+        """
+        caps: list[str] = []
+        if self.has_bridge:
+            caps += ["prompt", "interrupt", "model", "effort", "compact", "clear", "answer"]
+        if self.managed:
+            caps += ["kill", "restart", "hard_interrupt", "terminal"]
+            if not self.has_bridge:
+                # Pre-bridge sessions still take the daemon's tmux paths.
+                caps += ["prompt", "interrupt", "model", "effort", "compact", "clear", "answer"]
+        return sorted(set(caps))
 
     def to_dict(self) -> dict:
         return {
@@ -50,6 +84,9 @@ class Session:
             ],
             "created_at": self.created_at,
             "last_heartbeat": self.last_heartbeat,
+            "managed": self.managed,
+            "bridge": self.has_bridge,
+            "capabilities": self.capabilities,
         }
 
 
@@ -58,7 +95,7 @@ class SessionRegistry:
         self._sessions: dict[str, Session] = {}
         self._lock = asyncio.Lock()
 
-    async def register(self, session_id: str, name: str, cwd: str, dir_name: str, ws=None) -> tuple[Session, bool]:
+    async def register(self, session_id: str, name: str, cwd: str, dir_name: str, ws=None, managed: bool = True) -> tuple[Session, bool]:
         """Register a session. Returns (session, is_reconnect).
 
         If a session with this ID already exists, the old WebSocket is replaced
@@ -81,10 +118,14 @@ class SessionRegistry:
                 cwd=cwd,
                 dir_name=dir_name,
                 ws=ws,
+                managed=managed,
             )
-            # Preserve connected clients on reconnect
+            # Preserve connected clients and the bridge on reconnect
             if old:
                 session.connected_clients = old.connected_clients
+                session.bridge_id = old.bridge_id
+                session.bridge_seen_at = old.bridge_seen_at
+                session.info = old.info
             self._sessions[session_id] = session
             return session, is_reconnect
 
@@ -133,7 +174,7 @@ class SessionRegistry:
 
     async def _prune_stale(self):
         async with self._lock:
-            stale = [sid for sid, s in self._sessions.items() if s.is_stale]
+            stale = [sid for sid, s in self._sessions.items() if s.is_stale and not s.has_bridge]
             for sid in stale:
                 session = self._sessions.pop(sid, None)
                 if session:

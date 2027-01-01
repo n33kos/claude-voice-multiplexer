@@ -168,6 +168,12 @@
   border: 1px solid var(--color-button-border);
   color: var(--color-text-tertiary);
 
+  // No terminal for sessions started outside vmux.
+  &:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
   &:active {
     background-color: var(--color-button-active-bg);
   }

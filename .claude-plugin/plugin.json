@@ -1,6 +1,21 @@
 {
   "name": "voice-multiplexer",
   "description": "Remote voice interaction with multiple Claude Code sessions. Talk to your running Claude sessions from anywhere — switch between them and control them by voice.",
-  "version": "5.1.0",
-  "author": { "name": "Nicholas Suski" }
+  "version": "6.0.0",
+  "author": { "name": "Nicholas Suski" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "relayUrl": {
+      "type": "string",
+      "title": "Relay URL",
+      "description": "Where the vmux relay server listens.",
+      "default": "http://127.0.0.1:3100"
+    },
+    "connectUnmanaged": {
+      "type": "boolean",
+      "title": "Connect sessions vmux didn't start",
+      "description": "Show Claude sessions you started yourself in the vmux web app (voice, permissions and usage work; kill, restart and the terminal view don't).",
+      "default": true
+    }
+  }
 }

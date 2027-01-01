@@ -31,6 +31,8 @@ export interface Settings {
   speakerMuted: boolean
   showStatusPill: boolean
   showParticles: boolean
+  /** List Claude sessions vmux didn't start (in an "Other sessions" group). */
+  showOtherSessions: boolean
   theme: ThemeMode
   audioReactiveParticles: boolean
   showTitle: boolean
@@ -86,6 +88,7 @@ const DEFAULTS: Settings = {
   speakerMuted: false,
   showStatusPill: true,
   showParticles: true,
+  showOtherSessions: true,
   theme: 'system',
   audioReactiveParticles: false,
   showTitle: true,

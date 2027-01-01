@@ -392,8 +392,9 @@ export function MicControls({
       <div className={styles.ButtonRow}>
         <button
           onClick={onTerminalOpen}
+          disabled={!onTerminalOpen}
           className={classNames(styles.CircleButton, styles.TerminalButton)}
-          title="Open terminal"
+          title={onTerminalOpen ? "Open terminal" : "No terminal: this session was started outside vmux"}
         >
           <svg className={styles.ButtonIcon} viewBox="0 0 20 20" fill="currentColor">
             <path

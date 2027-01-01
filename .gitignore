@@ -12,3 +12,6 @@ web/node_modules/
 .venv/
 venv/
 .playwright/
+# Claude Code writes these for editors when it loads the plugin from this folder
+/tsconfig.json
+.claude-plugin/types/

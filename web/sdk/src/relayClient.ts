@@ -370,12 +370,30 @@ export class RelayClient extends Emitter<RelayClientEvents> {
    * `isFinal` also presses Enter on Claude Code's final submit prompt.
    */
   answerQuestion(sessionId: string, optionIndex: number, label: string, entryTimestamp: number, isFinal: boolean): void {
-    this.send({ type: "answer_question", session_id: sessionId, option_index: optionIndex, submit_after: isFinal });
+    const card = (this.state.transcripts[sessionId] || []).find(
+      (e) => e.speaker === "question" && e.timestamp === entryTimestamp,
+    );
+    this.send({
+      type: "answer_question",
+      session_id: sessionId,
+      option_index: optionIndex,
+      submit_after: isFinal,
+      label,
+      ...(card?.question?.tool_use_id ? { tool_use_id: card.question.tool_use_id } : {}),
+      question_index: card?.question?.question_index ?? 0,
+    });
     this.setState(questionAnswered(this.state, sessionId, entryTimestamp, { optionIndex, label }));
   }
 
   answerPermission(sessionId: string, choice: PermissionChoice): void {
-    this.send({ type: "answer_permission", session_id: sessionId, choice });
+    const entries = this.state.transcripts[sessionId] || [];
+    const card = [...entries].reverse().find((e) => e.speaker === "permission" && !e.permissionAnswered);
+    this.send({
+      type: "answer_permission",
+      session_id: sessionId,
+      choice,
+      ...(card?.permission?.request_id ? { request_id: card.permission.request_id } : {}),
+    });
     this.setState(permissionAnswered(this.state, sessionId, choice));
   }
 

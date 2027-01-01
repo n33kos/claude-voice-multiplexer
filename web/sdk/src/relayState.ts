@@ -9,6 +9,7 @@ import type {
   AgentState,
   AgentStatus,
   AskQuestion,
+  ContextUsage,
   PermissionChoice,
   PermissionRequest,
   PREntry,
@@ -51,6 +52,14 @@ export interface RelayState {
   terminalSnapshot: TerminalSnapshot | null;
   terminalSnapshotLoading: boolean;
   speech: Record<string, SpeechState>;
+  /**
+   * The relay hears the user mid-utterance in the connected session.  While
+   * set, the mic stays live whatever Claude is doing, so an activity update
+   * can't cut the user off.
+   */
+  userSpeaking: boolean;
+  /** Latest pushed usage per session (bridge sessions push it live). */
+  usage: Record<string, ContextUsage>;
 }
 
 const IDLE: AgentStatus = { state: "idle", activity: null };
@@ -70,6 +79,8 @@ export function initialRelayState(): RelayState {
     terminalSnapshot: null,
     terminalSnapshotLoading: false,
     speech: {},
+    userSpeaking: false,
+    usage: {},
   };
 }
 
@@ -133,7 +144,46 @@ export function reduceServerMessage(s: RelayState, data: Msg, now: number = Date
       return { ...s, connectedSessionId: null, connectedSessionName: null };
 
     case "session_disconnected":
-      return { ...s, connectedSessionId: null, connectedSessionName: null, agentStatus: IDLE };
+      return { ...s, connectedSessionId: null, connectedSessionName: null, agentStatus: IDLE, userSpeaking: false };
+
+    case "user_speaking":
+      if (data.session_id !== s.connectedSessionId) return s;
+      return { ...s, userSpeaking: !!data.speaking };
+
+    case "usage":
+      if (!data.session_id || !data.usage) return s;
+      return { ...s, usage: { ...s.usage, [data.session_id]: data.usage as ContextUsage } };
+
+    case "permission_resolved": {
+      const list = s.transcripts[data.session_id];
+      if (!list || !data.request_id) return s;
+      const decision = data.decision as string;
+      const shown = decision === "allow" || decision === "allow_always" || decision === "deny" ? decision : "elsewhere";
+      let changed = false;
+      const updated = list.map((e) => {
+        if (e.speaker === "permission" && e.permission?.request_id === data.request_id && !e.permissionAnswered) {
+          changed = true;
+          return { ...e, permissionAnswered: shown as TranscriptEntry["permissionAnswered"] };
+        }
+        return e;
+      });
+      return changed ? withTranscript(s, data.session_id, updated) : s;
+    }
+
+    case "question_resolved": {
+      const list = s.transcripts[data.session_id];
+      if (!list || !data.tool_use_id) return s;
+      const answers = (data.answers || {}) as Record<string, string>;
+      let changed = false;
+      const updated = list.map((e) => {
+        if (e.speaker !== "question" || !e.question || e.answered || e.question.tool_use_id !== data.tool_use_id) return e;
+        changed = true;
+        const label = answers[e.question.question] ?? "Answered in the terminal";
+        const optionIndex = e.question.options.findIndex((o) => o.label === label);
+        return { ...e, answered: { optionIndex, label } };
+      });
+      return changed ? withTranscript(s, data.session_id, updated) : s;
+    }
 
     case "transcript": {
       const sessionId = data.session_id;
@@ -289,11 +339,12 @@ export function connectionClosed(s: RelayState): RelayState {
     connectedSessionId: null,
     connectedSessionName: null,
     agentStatus: IDLE,
+    userSpeaking: false,
   };
 }
 
 export function sessionLeft(s: RelayState): RelayState {
-  return { ...s, connectedSessionId: null, connectedSessionName: null, agentStatus: IDLE };
+  return { ...s, connectedSessionId: null, connectedSessionName: null, agentStatus: IDLE, userSpeaking: false };
 }
 
 export function interrupted(s: RelayState): RelayState {

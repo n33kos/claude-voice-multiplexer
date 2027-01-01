@@ -1,6 +1,6 @@
 # Claude Voice Multiplexer
 
-A Claude Code MCP plugin and relay server for remote voice interaction with multiple Claude Code sessions. Talk to your running Claude sessions from anywhere — switch between them, see their output, and control them by voice from your phone or any browser.
+A Claude Code plugin and relay server for remote voice interaction with multiple Claude Code sessions. Talk to your running Claude sessions from anywhere — switch between them, see their output, and control them by voice from your phone or any browser.
 
 **v3.0**: Powered by `vmuxd`, a persistent daemon that manages all services and spawns Claude sessions on demand from the web app. Now with inter-session messaging, interactive terminal, and improved keystroke reliability.
 
@@ -45,14 +45,18 @@ For remote access: expose relay server via tunnel (Cloudflare/ngrok/Tailscale)
 - **Unix socket IPC**: Exposes `/tmp/vmuxd.sock` (mode 0600) for the `vmux` CLI and the relay server to send commands.
 - **Auto-update**: Polls the plugin cache every 60 seconds. If a newer version is found, copies daemon files and restarts via launchd.
 
-### Session Registration (MCP Plugin)
+### The Bridge (`hooks/bridge.tsx`)
 
-Each Claude Code session registers with the relay via the bundled MCP plugin and the `SessionStart` hook:
+The plugin is a Claude Code hooks module that runs inside every session and talks to the relay over two HTTP channels:
 
-1. The hook POSTs to `/api/sessions/<id>/register` with the cwd and dir name; the relay tracks the session and shows it in the web UI
-2. Voice input is delivered to the session by injecting transcribed text into the tmux pane (send-keys), not via a blocking MCP call
-3. Claude's response text is pushed back to the relay (via `relay_respond` or the Stop hook) and synthesized with Kokoro
-4. Kokoro audio streams back to the client over LiveKit
+- `POST /api/bridge/register`, then `POST /api/bridge/<id>/events`: what happens in the session, in order — Claude's replies, tool activity and output, subagents, tasks, PRs, permission prompts, questions, model/effort and live usage (context window, 5-hour and weekly limits with reset times).
+- `GET /api/bridge/<id>/commands?after=<seq>`: a long-poll for what the relay wants done — the user's words as a prompt, `/compact`, `/clear`, `/effort`, a model change, an interrupt, answers to prompts and questions. Numbered, so a reconnect never runs one twice.
+
+The relay session id is `sha256(cwd)[:12]`. Sessions vmux spawns carry `VMUX_MANAGED=<tmux session>`; the relay offers kill, restart, hard interrupt and the terminal view only for those (`capabilities` in the session list). A Claude started by hand still gets voice, permissions, questions, model/effort and usage, and shows under "Other sessions" (hide it in Settings, or turn off the plugin option "Connect sessions vmux didn't start").
+
+Permission prompts: while a web client watches the session, the bridge holds the prompt, posts a card, speaks it, and shows Allow / Always / Deny / Dialog above the terminal prompt; whichever answers first wins. Questions (AskUserQuestion) race the terminal dialog the same way.
+
+Note: switching model or effort from the web app runs Claude Code's own `/model` and `/effort`, which also save the choice as your default for new sessions.
 
 ### Session Spawning Flow
 
@@ -72,9 +76,9 @@ Web app "New Session" → POST /api/sessions/spawn {"cwd": "/path/to/project"}
 Phone mic → LiveKit (WebRTC) → Relay Server (LiveKit Agent)
   → VAD detects end-of-speech
   → Whisper (local STT) → transcribed text
-  → WebSocket → MCP plugin in Claude session
+  → bridge plugin in the Claude session (prompt)
   → Claude processes, generates response text
-  → WebSocket → Relay Server
+  → bridge plugin → Relay Server
   → Kokoro (local TTS) → PCM audio
   → LiveKit (WebRTC) → Phone speaker
 ```
@@ -136,21 +140,16 @@ vmux update-if-newer            # apply update from plugin cache
 vmux shutdown                   # stop daemon and all services
 ```
 
-### 3. MCP Tools (`relay-server/mcp_tools.py`)
-
-FastMCP tools embedded in the relay server and served over SSE at `/mcp/sse`.
+### 3. Tools Claude Can Call (registered by the bridge)
 
 | Tool                 | Description                                                                     |
 | -------------------- | ------------------------------------------------------------------------------- |
-| `relay_respond`      | Send Claude's response text back to the relay for TTS synthesis.                |
-| `relay_activity`     | Update the web client with Claude's current activity.                           |
-| `relay_disconnect`   | Unregister this session from the relay.                                         |
-| `relay_status`       | Show current relay connection status.                                           |
-| `relay_notify`       | Post a background-agent completion notice to the web transcript.                |
 | `relay_code_block`   | Push a code snippet or diff to the transcript.                                  |
 | `relay_file`         | Relay a file directly to the web app (no token cost).                           |
 | `relay_image`        | Relay an image directly to the web app.                                         |
 | `generate_auth_code` | Generate a 6-digit pairing code for authorizing a new device.                  |
+
+Replies are spoken automatically; there is nothing for Claude to call. The relay still serves the old MCP tools at `/mcp/sse` for sessions running a pre-6.0 plugin.
 
 ### 4. Relay Server (`relay-server/`)
 
@@ -428,7 +427,7 @@ Each service restarts on failure with exponential backoff:
 
 ### Relay Restart Recovery
 
-When the relay server restarts (crash or auto-update), existing sessions reconnect on their next user prompt — the `UserPromptSubmit` hook re-registers the session with the relay if needed. No daemon-side recovery dance is required; voice input continues working because it routes through tmux send-keys rather than a long-lived MCP transport.
+When the relay server restarts (crash or auto-update), each session's bridge notices on its next poll and registers again within seconds. No daemon-side recovery is needed.
 
 ### Auto-Update Flow
 
@@ -447,8 +446,11 @@ If `version > installed VERSION`:
 ```
 claude-voice-multiplexer/
 ├── .claude-plugin/
-│   └── plugin.json                      # Plugin manifest (v3.0.0)
-├── .mcp.json                            # Bundled MCP server definition
+│   └── plugin.json                      # Plugin manifest
+├── hooks/
+│   ├── hooks.json                       # Names the bridge module
+│   └── bridge.tsx                       # The in-session bridge (hooks module)
+├── types/index.d.ts                     # The bridge's $.state contract
 ├── README.md
 ├── daemon/
 │   ├── vmuxd.py                         # Main daemon process
@@ -465,7 +467,8 @@ claude-voice-multiplexer/
 │   └── auth-code/SKILL.md
 ├── relay-server/
 │   ├── server.py                        # FastAPI server + session control endpoints
-│   ├── mcp_tools.py                     # FastMCP tools over SSE
+│   ├── bridge.py                        # Command queues for the bridge plugin
+│   ├── mcp_tools.py                     # Legacy MCP tools (pre-6.0 plugins)
 │   ├── livekit_agent.py                 # LiveKit agent (VAD, STT, TTS)
 │   ├── audio.py                         # Whisper/Kokoro clients
 │   ├── registry.py                      # Session registry

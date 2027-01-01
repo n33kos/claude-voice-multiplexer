@@ -29,6 +29,57 @@
 }
 
 
+.JumpAnchor {
+  position: relative;
+  height: 0;
+  z-index: 20;
+}
+
+.JumpToBottom {
+  position: absolute;
+  bottom: 0.75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.375rem 0.875rem;
+  border-radius: 999px;
+  border: 1px solid var(--color-border, rgba(255, 255, 255, 0.12));
+  background: var(--color-surface, rgba(30, 30, 30, 0.92));
+  color: var(--color-text-muted, inherit);
+  font-size: 0.8125rem;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  backdrop-filter: blur(8px);
+  animation: jumpIn 160ms ease-out;
+
+  svg {
+    width: 0.75rem;
+    height: 0.75rem;
+  }
+
+  &:hover {
+    color: var(--color-text, inherit);
+  }
+}
+
+.JumpToBottomNew {
+  color: var(--color-text, inherit);
+  border-color: var(--color-accent, rgba(120, 170, 255, 0.6));
+}
+
+@keyframes jumpIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 0.5rem);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
 .ScrollContainer {
   display: flex;
   flex-direction: column;

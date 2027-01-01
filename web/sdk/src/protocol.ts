@@ -25,6 +25,52 @@ export interface Session {
   last_heartbeat: number;
   health?: SessionHealth;
   daemon_managed?: boolean;
+  /** vmux started this session in a tmux pane it controls (kill, restart, terminal work). */
+  managed?: boolean;
+  /** The session's bridge plugin is connected. */
+  bridge?: boolean;
+  /**
+   * What the relay can do in this session: prompt, interrupt, model, effort,
+   * compact, clear, answer (bridge or daemon), kill, restart, hard_interrupt,
+   * terminal (managed only).  Absent from older relays: assume everything.
+   */
+  capabilities?: SessionCapability[];
+}
+
+export type SessionCapability =
+  | "prompt"
+  | "interrupt"
+  | "model"
+  | "effort"
+  | "compact"
+  | "clear"
+  | "answer"
+  | "kill"
+  | "restart"
+  | "hard_interrupt"
+  | "terminal";
+
+/** Whether a session supports an action (older relays send no list: yes). */
+export function sessionCan(session: Pick<Session, "capabilities"> | null | undefined, capability: SessionCapability): boolean {
+  if (!session?.capabilities) return true;
+  return session.capabilities.includes(capability);
+}
+
+/** Context window and plan usage for a session (GET /api/sessions/{id}/context, or the "usage" push). */
+export interface ContextUsage {
+  model: string;
+  model_name: string;
+  context_window: number;
+  used_tokens: number;
+  percentage: number;
+  cost_usd?: number | null;
+  rate_limit_5h?: number | null;
+  rate_limit_5h_resets_at?: string | null;
+  rate_limit_7d?: number | null;
+  rate_limit_7d_resets_at?: string | null;
+  effort?: string | null;
+  /** "bridge" when it comes from Claude Code itself. */
+  source?: string;
 }
 
 /** Server-side session metadata (display names, color and voice overrides). */
@@ -49,11 +95,15 @@ export interface AskQuestion {
   options: AskOption[];
   question_index?: number;
   question_count?: number;
+  /** The AskUserQuestion call this card belongs to (bridge sessions). */
+  tool_use_id?: string;
 }
 
 export interface PermissionRequest {
   tool_name: string;
   summary?: string;
+  /** Identifies the held permission prompt (bridge sessions). */
+  request_id?: string;
 }
 
 export type PermissionChoice = "allow" | "allow_always" | "deny";
@@ -81,7 +131,8 @@ export interface TranscriptEntry {
   question?: AskQuestion;
   answered?: { optionIndex: number; label: string };
   permission?: PermissionRequest;
-  permissionAnswered?: PermissionChoice;
+  /** How the card was answered; "elsewhere" = in the terminal, or the call went away. */
+  permissionAnswered?: PermissionChoice | "elsewhere";
   agent_id?: string;
   agent_type?: string;
   kind?: string;
@@ -196,6 +247,10 @@ export type ServerMessage =
   | { type: "terminal_data"; data: string }
   | { type: "session_metadata_updated"; metadata: ServerSessionMetadata }
   | { type: "turn-complete" }
+  | { type: "user_speaking"; session_id: string; speaking: boolean }
+  | { type: "usage"; session_id: string; usage: ContextUsage }
+  | { type: "permission_resolved"; session_id: string; request_id: string; decision: string }
+  | { type: "question_resolved"; session_id: string; tool_use_id: string; answers?: Record<string, string>; by?: string }
   | { type: "ping" }
   | { type: "error"; message: string }
   | SpeechMessage;
@@ -208,8 +263,8 @@ export type ClientMessage =
   | { type: "text_message"; text: string }
   | { type: "interrupt" }
   | { type: "pong" }
-  | { type: "answer_question"; session_id: string; option_index: number; submit_after: boolean }
-  | { type: "answer_permission"; session_id: string; choice: PermissionChoice }
+  | { type: "answer_question"; session_id: string; option_index: number; submit_after: boolean; label?: string; tool_use_id?: string; question_index?: number }
+  | { type: "answer_permission"; session_id: string; choice: PermissionChoice; request_id?: string }
   | { type: "capture_terminal"; lines: number }
   | { type: "terminal_input"; keys?: string; special_key?: string }
   | { type: "terminal_resize"; cols: number; rows: number }

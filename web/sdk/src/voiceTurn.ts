@@ -19,6 +19,9 @@
  *   - muted: always off, never auto-returns.
  * Manual talk-over: the user can force the mic on during Claude's turn.  That
  * stops the TTS immediately but leaves Claude's turn running in the background.
+ * The floor: once the relay hears the user start an utterance on a live mic
+ * (userSpeaking), the mic stays live until that utterance is transcribed,
+ * whatever Claude reports meanwhile, so a tool call can't cut the user off.
  */
 import { Emitter } from "./emitter";
 import type { AgentState } from "./protocol";
@@ -47,9 +50,14 @@ export function deriveVoiceState(
   posture: MicMode,
   manualOverride: boolean,
   wakeActive: boolean,
+  userSpeaking = false,
 ): DerivedVoiceState {
   const claudeTurn = agentState === "thinking" || agentState === "speaking";
 
+  // The user holds the floor mid-utterance on a mic they had open.
+  if (userSpeaking && (posture === "active" || wakeActive || manualOverride)) {
+    return { phase: claudeTurn ? "user_talkover" : "user_listening", micShouldBeLive: true, suspendWake: true };
+  }
   if (agentState === "error") {
     return { phase: "error", micShouldBeLive: false, suspendWake: true };
   }
@@ -84,6 +92,8 @@ export interface VoiceTurnState extends DerivedVoiceState {
   manualOverride: boolean;
   /** A wake-word match opened the mic for one utterance (posture stays "wake"). */
   wakeActive: boolean;
+  /** The relay hears the user mid-utterance. */
+  userSpeaking: boolean;
 }
 
 /**
@@ -99,6 +109,7 @@ export class VoiceTurn extends Emitter<{ change: VoiceTurnState }> {
   private posture: MicMode;
   private manualOverride = false;
   private wakeActive = false;
+  private userSpeaking = false;
   private commitSeq: number | null = null;
   private current: VoiceTurnState;
 
@@ -121,8 +132,8 @@ export class VoiceTurn extends Emitter<{ change: VoiceTurnState }> {
       this.agentState = agentState;
       // The override lasts only for the talk-over: it clears when Claude's turn ends.
       if (agentState === "idle" || agentState === "error") this.manualOverride = false;
-      // A wake listen ends once Claude takes the turn.
-      if (agentState !== "idle") this.wakeActive = false;
+      // A wake listen ends once Claude takes the turn (not mid-utterance).
+      if (agentState !== "idle" && !this.userSpeaking) this.wakeActive = false;
     }
     if (this.commitSeq !== null && userCommitSeq !== this.commitSeq) {
       // The user's utterance committed: transient live states drop.
@@ -130,6 +141,18 @@ export class VoiceTurn extends Emitter<{ change: VoiceTurnState }> {
       this.wakeActive = false;
     }
     this.commitSeq = userCommitSeq;
+    this.publish();
+  }
+
+  /** The relay's user_speaking signal for the connected session. */
+  setUserSpeaking(speaking: boolean): void {
+    if (speaking === this.userSpeaking) return;
+    this.userSpeaking = speaking;
+    // The utterance ended while Claude had the turn: a wake listen is spent.
+    if (!speaking && this.agentState !== "idle") {
+      this.wakeActive = false;
+      this.manualOverride = false;
+    }
     this.publish();
   }
 
@@ -159,11 +182,12 @@ export class VoiceTurn extends Emitter<{ change: VoiceTurnState }> {
 
   private compute(): VoiceTurnState {
     return {
-      ...deriveVoiceState(this.agentState, this.posture, this.manualOverride, this.wakeActive),
+      ...deriveVoiceState(this.agentState, this.posture, this.manualOverride, this.wakeActive, this.userSpeaking),
       agentState: this.agentState,
       posture: this.posture,
       manualOverride: this.manualOverride,
       wakeActive: this.wakeActive,
+      userSpeaking: this.userSpeaking,
     };
   }
 

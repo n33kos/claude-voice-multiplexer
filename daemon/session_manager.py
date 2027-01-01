@@ -243,7 +243,11 @@ class SessionManager:
             # SessionStart hook once Claude finishes initializing; we just
             # need to wait for the prompt to appear before assuming the
             # session is ready.
+            # VMUX_MANAGED tells the bridge plugin this session lives in a
+            # tmux pane vmux controls (kill, restart and the terminal view
+            # work), as opposed to a Claude someone started by hand.
             claude_cmd = (
+                f"export VMUX_MANAGED={tmux_session}; "
                 f"claude --continue --permission-mode auto || "
                 f"claude --permission-mode auto"
             )

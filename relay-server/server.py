@@ -37,6 +37,7 @@ from fastapi.staticfiles import StaticFiles
 from config import RELAY_HOST, RELAY_PORT, LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, AUTH_ENABLED, WHISPER_URL, KOKORO_URL, DAEMON_SECRET, ANTHROPIC_API_KEY, ANTHROPIC_API_URL
 import auth
 from registry import SessionRegistry
+from bridge import BridgeHub
 from livekit_agent import RelayAgent
 from metadata_store import MetadataStore
 import mcp_tools
@@ -562,7 +563,7 @@ async def lifespan(app: FastAPI):
     import audio as _audio_mod
     _audio_mod.set_http_client(_http_client)
 
-    _agent = RelayAgent(registry, _broadcast_sessions, _notify_client_status, _notify_client_transcript, _notify_client_event, metadata_store=metadata_store, notify_client_audio_fn=_notify_client_audio)
+    _agent = RelayAgent(registry, _broadcast_sessions, _notify_client_status, _notify_client_transcript, _notify_client_event, metadata_store=metadata_store, notify_client_audio_fn=_notify_client_audio, deliver_text_fn=_deliver_text)
     print("[server] Agent manager initialized (rooms created per session)")
 
     # Initialize MCP tools with relay server dependencies
@@ -1103,6 +1104,463 @@ async def restart_service(name: str, request: Request):
     return JSONResponse({"error": result.get("error", "Restart failed")}, status_code=500)
 
 
+# --- Bridge plugin (hooks/bridge/ in the Claude Code plugin) ---
+#
+# Every Claude session running the voice-multiplexer plugin has a bridge: a
+# hooks module inside Claude Code.  It registers here, posts what happens in
+# the session to /events, and long-polls /commands for what the relay wants
+# done (see bridge.py).  When a session has a live bridge the relay talks to
+# Claude through it; otherwise it falls back to the daemon's tmux paths,
+# which only pre-bridge sessions still need.
+
+bridge_hub = BridgeHub()
+
+# Which web-client count each bridge was last told, so it's sent on change.
+_bridge_client_counts: dict[str, int] = {}
+
+# Model aliases the engine offers → dropdown labels.
+_MODEL_ALIAS_LABELS = {
+    "default": "Default",
+    "best": "Best available",
+    "opusplan": "Opus plan mode",
+}
+
+
+def _model_alias_label(alias: str) -> str:
+    if alias in _MODEL_ALIAS_LABELS:
+        return _MODEL_ALIAS_LABELS[alias]
+    base, _, rest = alias.partition("[")
+    label = base.capitalize()
+    if rest.startswith("1m"):
+        label += " (1M context)"
+    return label
+
+
+def _model_display_name(model_id: str) -> str:
+    """claude-sonnet-5-6 → Sonnet 5.6; anything else unchanged."""
+    import re as _re
+    m = _re.match(r"^claude-([a-z]+)-(\d+)(?:-(\d+))?", model_id or "")
+    if not m:
+        return model_id or ""
+    name, major, minor = m.group(1), m.group(2), m.group(3)
+    return f"{name.capitalize()} {major}.{minor}" if minor else f"{name.capitalize()} {major}"
+
+
+def _bridge_usage_payload(session) -> Optional[dict]:
+    """The bridge's usage in the ContextUsage shape the web app reads."""
+    info = session.info or {}
+    usage = info.get("usage")
+    if not usage:
+        return None
+    ctx = usage.get("context") or {}
+    window = ctx.get("window") or 0
+    used = ctx.get("tokens") or 0
+    limits = {r.get("kind"): r for r in (usage.get("rateLimits") or [])}
+    five = limits.get("five_hour") or {}
+    seven = limits.get("seven_day") or {}
+    model = info.get("model") or ""
+    return {
+        "model": model,
+        "model_name": _model_display_name(model),
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "context_window": window,
+        "used_tokens": used,
+        "percentage": round(used / window * 100, 1) if window else 0,
+        "cost_usd": (usage.get("cost") or {}).get("usd"),
+        "cost_is_estimate": True,
+        "cwd": session.cwd,
+        "rate_limit_5h": five.get("percentUsed"),
+        "rate_limit_5h_resets_at": five.get("resetsAt"),
+        "rate_limit_7d": seven.get("percentUsed"),
+        "rate_limit_7d_resets_at": seven.get("resetsAt"),
+        "effort": info.get("effort"),
+        "source": "bridge",
+    }
+
+
+async def _broadcast_json(payload: dict) -> None:
+    msg = json.dumps(payload)
+    for client_ws in list(_clients.values()):
+        try:
+            await client_ws.send_text(msg)
+        except Exception:
+            pass
+
+
+def _buffer_entry_raw(session_id: str, entry: dict) -> None:
+    buf = _transcript_buffers.setdefault(session_id, [])
+    buf.append(entry)
+    if len(buf) > MAX_TRANSCRIPT_BUFFER:
+        _transcript_buffers[session_id] = buf[-MAX_TRANSCRIPT_BUFFER:]
+
+
+def _mark_buffered(session_id: str, key: str, match: str, **fields) -> None:
+    """Record an outcome on a buffered card (a question answered, a permission
+    decided) so a client that reconnects doesn't show it as still open."""
+    for entry in _transcript_buffers.get(session_id, []):
+        card = entry.get(key)
+        if isinstance(card, dict) and match in (card.get("request_id"), card.get("tool_use_id")):
+            card.update(fields)
+
+
+# Permission answers for bridge sessions, by request id.  The bridge's
+# tool.check hook long-polls for its answer: a hook waiting on its own promise
+# runs out of time within seconds, one waiting on a request can wait minutes.
+_permission_answers: dict[str, str] = {}
+_permission_events: dict[str, asyncio.Event] = {}
+
+
+def _answer_permission(request_id: str, choice: str) -> None:
+    if not request_id:
+        return
+    _permission_answers[request_id] = choice
+    if len(_permission_answers) > 200:  # answers nobody collected
+        for key in list(_permission_answers)[:100]:
+            _permission_answers.pop(key, None)
+    event = _permission_events.get(request_id)
+    if event:
+        event.set()
+
+
+@app.get("/api/bridge/{session_id}/permission/{request_id}")
+async def bridge_permission_wait(session_id: str, request_id: str, request: Request):
+    """Wait (up to 45 s) for the web app's answer to a held permission prompt.
+
+    Returns {"choice": "allow" | "allow_always" | "deny" | null}; null means
+    no answer yet, and the bridge asks again.
+    """
+    _require_auth(request)
+    if request_id not in _permission_answers:
+        event = _permission_events.setdefault(request_id, asyncio.Event())
+        try:
+            await asyncio.wait_for(event.wait(), timeout=45)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if _permission_events.get(request_id) is event and not event.is_set():
+                _permission_events.pop(request_id, None)
+    _permission_events.pop(request_id, None)
+    return JSONResponse({"choice": _permission_answers.pop(request_id, None)})
+
+
+async def _push_bridge_clients(session) -> None:
+    """Tell a session's bridge how many web clients watch it, on change.
+
+    The bridge only races permission prompts and questions against the web
+    app while someone is there to answer.
+    """
+    if not session.has_bridge:
+        return
+    count = len(session.connected_clients)
+    if _bridge_client_counts.get(session.session_id) == count:
+        return
+    _bridge_client_counts[session.session_id] = count
+    bridge_hub.send(session.session_id, {"type": "clients", "count": count})
+
+
+async def _session_action(session_id: str, action: str, **kw) -> dict:
+    """Run an action in a Claude session: through its bridge when it has one,
+    else through the daemon's tmux paths (sessions started before the bridge).
+
+    Returns {"ok": bool, "error"?: str}.
+    """
+    session = await registry.get(session_id)
+    if session and session.has_bridge:
+        command = {
+            "prompt": lambda: {"type": "prompt", "text": kw["text"], "source": kw.get("source", "text")},
+            "interrupt": lambda: {"type": "abort"},
+            "model": lambda: {"type": "config", "key": "model", "value": kw["model"]},
+            "effort": lambda: {"type": "command", "name": "effort", "args": kw["level"]},
+            "compact": lambda: {"type": "command", "name": "compact", "args": ""},
+            "clear": lambda: {"type": "command", "name": "clear", "args": ""},
+        }[action]()
+        bridge_hub.send(session_id, command)
+        return {"ok": True}
+
+    legacy = {
+        "prompt": lambda: {"cmd": "inject-text", "session_id": session_id, "text": kw["text"]},
+        "interrupt": lambda: {"cmd": "hard-interrupt", "session_id": session_id},
+        "model": lambda: {"cmd": "change-model", "session_id": session_id, "model": kw["model"]},
+        "effort": lambda: {"cmd": "change-effort", "session_id": session_id, "level": kw["level"]},
+        "compact": lambda: {"cmd": "compact", "session_id": session_id},
+        "clear": lambda: {"cmd": "clear-context", "session_id": session_id},
+    }[action]()
+    result = await _daemon_ipc(legacy)
+    return {"ok": bool(result.get("ok")), "error": result.get("error", "")}
+
+
+async def _deliver_text(session_id: str, text: str, source: str = "voice") -> bool:
+    """Send the user's words to Claude (voice transcript or typed text)."""
+    result = await _session_action(session_id, "prompt", text=text, source=source)
+    if not result["ok"]:
+        print(f"[deliver] {session_id}: {result.get('error')}")
+    return result["ok"]
+
+
+@app.post("/api/bridge/register")
+async def bridge_register(request: Request):
+    """A Claude session's bridge plugin announces itself.
+
+    Body: {cwd, bridge_id, name?, managed (the VMUX_MANAGED tmux session
+    name, or null), in_tmux, model?, model_options?}.  The relay session id is
+    sha256(cwd)[:12], as everywhere else.  A hand-started Claude in a folder
+    vmux already manages is refused, so it can't take over that session's
+    voice.  A session vmux started before the bridge existed has no
+    VMUX_MANAGED; one inside tmux in a folder vmux manages counts as managed.
+    """
+    _require_auth(request)
+    body = await request.json()
+    cwd = (body.get("cwd") or "").strip()
+    bridge_id = (body.get("bridge_id") or "").strip()
+    if not cwd or not bridge_id:
+        return JSONResponse({"error": "cwd and bridge_id are required"}, status_code=400)
+    managed = bool(body.get("managed"))
+    session_id = hashlib.sha256(cwd.encode()).hexdigest()[:12]
+
+    existing = await registry.get(session_id)
+    if not managed and body.get("in_tmux") and existing and existing.managed and existing.cwd == cwd:
+        managed = True
+    if not managed and existing and existing.managed and existing.cwd == cwd:
+        return JSONResponse(
+            {"error": "vmux already runs a session in this folder", "session_id": session_id},
+            status_code=409,
+        )
+
+    if existing is None or existing.cwd != cwd:
+        name = (body.get("name") or Path(cwd).name).strip()
+        session, _ = await registry.register(
+            session_id=session_id, name=name, cwd=cwd, dir_name=Path(cwd).name, managed=managed,
+        )
+        if _agent:
+            try:
+                await _agent.add_session(session_id, session.room_name)
+            except Exception as e:
+                print(f"[bridge] Failed to create room for {session_id}: {e}")
+    else:
+        session = existing
+        session.managed = managed or session.managed
+
+    fresh = bridge_hub.attach(session_id, bridge_id)
+    session.bridge_id = bridge_id
+    session.bridge_seen_at = time.time()
+    session.last_heartbeat = time.time()
+    for key in ("model", "model_options"):
+        if body.get(key) is not None:
+            session.info[key] = body[key]
+    _bridge_client_counts.pop(session_id, None)
+    print(f"[bridge] {session_id} registered (bridge {bridge_id[:8]}, managed={session.managed})")
+    await _broadcast_sessions()
+    return JSONResponse({
+        "ok": True,
+        "session_id": session_id,
+        "clients": len(session.connected_clients),
+        "fresh": fresh,
+    })
+
+
+@app.get("/api/bridge/{session_id}/commands")
+async def bridge_commands(session_id: str, request: Request, bridge_id: str = "", after: int = 0):
+    """Long-poll for commands (see bridge.BridgeHub.poll).  Doubles as the
+    bridge's heartbeat."""
+    _require_auth(request)
+    session = await registry.get(session_id)
+    if session and session.bridge_id == bridge_id:
+        session.bridge_seen_at = time.time()
+        session.last_heartbeat = time.time()
+    result = await bridge_hub.poll(session_id, bridge_id, after)
+    if session and session.bridge_id == bridge_id:
+        session.bridge_seen_at = time.time()
+    return JSONResponse(result)
+
+
+@app.post("/api/bridge/{session_id}/events")
+async def bridge_events(session_id: str, request: Request):
+    """Events from a session's bridge, in the order they happened."""
+    _require_auth(request)
+    body = await request.json()
+    session = await registry.get(session_id)
+    bridge_id = body.get("bridge_id") or ""
+    if not session or not session.bridge_id:
+        return JSONResponse({"error": "not registered", "reregister": True}, status_code=409)
+    if session.bridge_id != bridge_id:
+        return JSONResponse({"error": "another Claude took over this session", "superseded": True}, status_code=409)
+    session.bridge_seen_at = time.time()
+    session.last_heartbeat = time.time()
+    for event in body.get("events") or []:
+        try:
+            await _bridge_event(session, event)
+        except Exception as e:
+            print(f"[bridge] {session_id} event {event.get('type')!r} failed: {e}")
+    return JSONResponse({"ok": True})
+
+
+async def _bridge_event(session, ev: dict) -> None:
+    sid = session.session_id
+    kind = ev.get("type")
+
+    if kind == "turn.start":
+        if _agent:
+            await _agent.handle_turn_start(sid)
+
+    elif kind == "turn.complete":
+        await _finish_turn(sid)
+
+    elif kind == "assistant.text":
+        text = ev.get("text") or ""
+        if text.strip():
+            message_id = ev.get("message_id") or None
+            await _notify_client_transcript(sid, "claude", text, **({"message_id": message_id} if message_id else {}))
+            if _agent:
+                await _agent.handle_claude_response(sid, text, message_id)
+
+    elif kind == "user.prompt":
+        # A prompt typed in the terminal; ones from vmux are already shown.
+        text = (ev.get("text") or "").strip()
+        if text:
+            await _notify_client_transcript(sid, "user", text)
+
+    elif kind == "tool.start":
+        if _agent:
+            await _agent.handle_status_update(
+                sid, ev.get("activity") or ev.get("tool_name") or "Working",
+                agent_id=ev.get("agent_id") or "", agent_type=ev.get("agent_type") or "",
+                tool_use_id=ev.get("tool_use_id") or "", tool_name=ev.get("tool_name") or "",
+            )
+
+    elif kind == "tool.end":
+        await _broadcast_json({
+            "type": "tool_result",
+            "session_id": sid,
+            "tool_use_id": ev.get("tool_use_id") or "",
+            "tool_name": ev.get("tool_name") or "",
+            "result_text": ev.get("result_text") or "",
+            "lines_total": int(ev.get("lines_total") or 0),
+            "truncated": bool(ev.get("truncated")),
+            "ts": time.time(),
+        })
+
+    elif kind == "pr":
+        await _record_pr(sid, ev.get("url") or "", ev.get("pr_number"), ev.get("title") or "")
+
+    elif kind == "notify":
+        await _post_notice(
+            sid, ev.get("message") or "", source=ev.get("source") or "", speak=bool(ev.get("speak")),
+            agent_id=ev.get("agent_id") or "", agent_type=ev.get("agent_type") or "", kind=ev.get("kind") or "",
+        )
+
+    elif kind == "task.created":
+        await _record_task_created(sid, ev)
+
+    elif kind == "task.updated":
+        await _record_task_update(sid, ev)
+
+    elif kind == "permission.ask":
+        await _post_permission_card(
+            sid, ev.get("tool_name") or "tool", ev.get("summary") or "",
+            request_id=ev.get("request_id") or "",
+        )
+        if _agent and ev.get("speak", True):
+            await _agent.handle_claude_response(sid, ev.get("spoken") or f"Claude needs permission to use {ev.get('tool_name') or 'a tool'}.")
+
+    elif kind == "permission.resolved":
+        request_id = ev.get("request_id") or ""
+        _mark_buffered(sid, "permission", request_id, resolved=ev.get("decision") or "answered")
+        await _broadcast_json({
+            "type": "permission_resolved", "session_id": sid, "request_id": request_id,
+            "decision": ev.get("decision") or "", "by": ev.get("by") or "", "ts": time.time(),
+        })
+
+    elif kind == "question.ask":
+        questions = ev.get("questions") or []
+        tool_use_id = ev.get("tool_use_id") or ""
+        if _agent and ev.get("spoken"):
+            await _agent.handle_claude_response(sid, ev["spoken"])
+        for i, q in enumerate(questions):
+            await _post_question_card(sid, q, i, len(questions), tool_use_id=tool_use_id)
+
+    elif kind == "question.resolved":
+        tool_use_id = ev.get("tool_use_id") or ""
+        _mark_buffered(sid, "question", tool_use_id, resolved=True)
+        await _broadcast_json({
+            "type": "question_resolved", "session_id": sid, "tool_use_id": tool_use_id,
+            "answers": ev.get("answers") or {}, "by": ev.get("by") or "", "ts": time.time(),
+        })
+
+    elif kind == "info":
+        for key in ("model", "model_options", "effort"):
+            if ev.get(key) is not None:
+                session.info[key] = ev[key]
+        await _broadcast_usage(session)
+
+    elif kind == "usage":
+        session.info["usage"] = {k: ev.get(k) for k in ("context", "rateLimits", "cost")}
+        await _broadcast_usage(session)
+
+    elif kind == "code":
+        await _notify_client_transcript(sid, "code", ev.get("code") or "", filename=ev.get("filename") or "", language=ev.get("language") or "")
+
+    elif kind == "file":
+        p = Path(ev.get("path") or "").expanduser()
+        content = p.read_text(encoding="utf-8", errors="replace")
+        await _notify_client_transcript(sid, "file", content, filename=p.name, language=_LANGUAGE_BY_SUFFIX.get(p.suffix.lower(), ""))
+        if ev.get("read_aloud") and _agent:
+            await _agent.handle_claude_response(sid, content)
+
+    elif kind == "image":
+        import base64
+        p = Path(ev.get("path") or "").expanduser()
+        mime_type = _IMAGE_MIME_BY_SUFFIX.get(p.suffix.lower())
+        if mime_type:
+            data = base64.b64encode(p.read_bytes()).decode("ascii")
+            await _notify_client_transcript(sid, "image", data, filename=p.name, mime_type=mime_type)
+
+    elif kind == "session.end":
+        bridge_hub.detach(sid, session.bridge_id or "")
+        session.bridge_id = None
+        if not session.managed:
+            await registry.unregister(sid)
+            if _agent:
+                try:
+                    await _agent.remove_session(sid)
+                except Exception:
+                    pass
+        await _broadcast_sessions()
+
+
+_IMAGE_MIME_BY_SUFFIX = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+    ".webp": "image/webp", ".svg": "image/svg+xml", ".bmp": "image/bmp", ".ico": "image/x-icon",
+}
+_LANGUAGE_BY_SUFFIX = {
+    ".py": "python", ".js": "javascript", ".ts": "typescript", ".tsx": "typescript",
+    ".jsx": "javascript", ".json": "json", ".md": "markdown", ".yaml": "yaml", ".yml": "yaml",
+    ".xml": "xml", ".html": "html", ".css": "css", ".java": "java", ".go": "go", ".rs": "rust",
+    ".rb": "ruby", ".php": "php", ".sh": "bash", ".c": "c", ".cpp": "cpp", ".sql": "sql",
+}
+
+
+async def _broadcast_usage(session) -> None:
+    payload = _bridge_usage_payload(session)
+    if payload:
+        await _broadcast_json({"type": "usage", "session_id": session.session_id, "usage": payload})
+
+
+@app.post("/api/auth/bridge-code")
+async def bridge_auth_code(request: Request):
+    """A pairing code for the plugin's generate_auth_code tool (daemon secret only)."""
+    device = _require_auth(request)
+    if device.get("device_id") != "daemon":
+        raise HTTPException(status_code=403, detail="daemon only")
+    if not AUTH_ENABLED:
+        return JSONResponse({"code": None, "message": "Auth disabled."})
+    code = auth.generate_pair_code()
+    return JSONResponse({"code": code, "expires_in": auth.CODE_TTL_S})
+
+
+
 @app.get("/api/sessions")
 async def list_sessions(request: Request):
     """List all registered Claude Code sessions."""
@@ -1195,16 +1653,10 @@ async def send_message_to_session(session_id: str, request: Request):
     # Identify the caller
     caller = device.get("device_name", "cli")
 
-    # Inject the message into the session's tmux pane via the daemon — same
-    # path the LiveKit agent uses for voice transcription.
-    inject_result = await _daemon_ipc({
-        "cmd": "inject-text", "session_id": session_id, "text": text,
-    })
-    if not inject_result.get("ok"):
-        return JSONResponse(
-            {"error": inject_result.get("error") or "inject-text failed"},
-            status_code=500,
-        )
+    # Same path the LiveKit agent uses for voice transcription.
+    result = await _session_action(session_id, "prompt", text=text, source="text")
+    if not result["ok"]:
+        return JSONResponse({"error": result.get("error") or "delivery failed"}, status_code=500)
 
     # Set agent to thinking state
     if _agent:
@@ -1218,9 +1670,10 @@ async def send_message_to_session(session_id: str, request: Request):
 
 @app.post("/api/sessions/{session_id}/interrupt")
 async def interrupt_session(session_id: str, request: Request):
-    """Send hard interrupt to a session via daemon (Ctrl-C + MCP reconnect)."""
+    """Stop the session's running turn (the bridge aborts it; pre-bridge
+    sessions get the daemon's Ctrl-C)."""
     _require_auth(request)
-    result = await _daemon_ipc({"cmd": "hard-interrupt", "session_id": session_id})
+    result = await _session_action(session_id, "interrupt")
     if result.get("ok"):
         # The interrupt cancels the current turn, so the Stop hook won't
         # fire.  Manually route through handle_claude_listening + the
@@ -1597,8 +2050,17 @@ async def notify_from_hook(session_id: str, request: Request):
     if not session:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    full_message = f"[{source}] {message}" if source else message
+    await _post_notice(session_id, message, source=source, speak=speak,
+                       agent_id=agent_id, agent_type=agent_type, kind=kind)
+    return JSONResponse({"ok": True})
 
+
+async def _post_notice(session_id: str, message: str, *, source: str = "", speak: bool = False,
+                       agent_id: str = "", agent_type: str = "", kind: str = "") -> None:
+    """A system bubble in the transcript (subagent start/stop, compaction), optionally spoken."""
+    if not message.strip():
+        return
+    full_message = f"[{source}] {message}" if source else message
     extras = {}
     if agent_id:
         extras["agent_id"] = agent_id
@@ -1606,13 +2068,9 @@ async def notify_from_hook(session_id: str, request: Request):
         extras["agent_type"] = agent_type
     if kind:
         extras["kind"] = kind
-
     await _notify_client_transcript(session_id, "system", full_message, **extras)
-
     if speak and _agent:
         _spawn_background(_agent.handle_claude_response(session_id, message))
-
-    return JSONResponse({"ok": True})
 
 
 def _task_list_snapshot(session_id: str) -> list[dict]:
@@ -1649,6 +2107,15 @@ async def task_created_from_hook(session_id: str, request: Request):
     task_id = (body.get("task_id") or "").strip()
     if not task_id:
         return JSONResponse({"ok": False, "error": "task_id required"}, status_code=400)
+    await _record_task_created(session_id, body)
+    return JSONResponse({"ok": True})
+
+
+async def _record_task_created(session_id: str, body: dict) -> None:
+    """Add (or refresh) a task row and broadcast the list.  Idempotent on task_id."""
+    task_id = (body.get("task_id") or "").strip()
+    if not task_id:
+        return
     subject = (body.get("subject") or "").strip()
     description = (body.get("description") or "").strip()
     teammate = (body.get("teammate") or "").strip() or None
@@ -1677,7 +2144,6 @@ async def task_created_from_hook(session_id: str, request: Request):
             "updated_at": now,
         }
     await _broadcast_task_list(session_id)
-    return JSONResponse({"ok": True})
 
 
 @app.post("/api/sessions/{session_id}/task-update")
@@ -1692,6 +2158,15 @@ async def task_update_from_hook(session_id: str, request: Request):
     task_id = (body.get("task_id") or "").strip()
     if not task_id:
         return JSONResponse({"ok": False, "error": "task_id required"}, status_code=400)
+    await _record_task_update(session_id, body)
+    return JSONResponse({"ok": True})
+
+
+async def _record_task_update(session_id: str, body: dict) -> None:
+    """Change a task's status ("deleted" removes it) and broadcast the list."""
+    task_id = (body.get("task_id") or "").strip()
+    if not task_id:
+        return
     status = (body.get("status") or "completed").strip() or "completed"
     subject = (body.get("subject") or "").strip()
     teammate = (body.get("teammate") or "").strip() or None
@@ -1701,7 +2176,7 @@ async def task_update_from_hook(session_id: str, request: Request):
     if status == "deleted":
         tasks.pop(task_id, None)
         await _broadcast_task_list(session_id)
-        return JSONResponse({"ok": True})
+        return
 
     if status not in ("pending", "in_progress", "completed"):
         status = "completed"
@@ -1716,8 +2191,8 @@ async def task_update_from_hook(session_id: str, request: Request):
         if teammate:
             existing["teammate"] = teammate
     else:
-        # Task was never seen via TaskCreated (e.g. hook missed, or this is
-        # a stale id).  Synthesize a row so the UI still reflects the update.
+        # Never saw it created (e.g. a missed event): synthesize a row so
+        # the UI still reflects the update.
         tasks[task_id] = {
             "task_id": task_id,
             "subject": subject,
@@ -1728,7 +2203,6 @@ async def task_update_from_hook(session_id: str, request: Request):
             "updated_at": now,
         }
     await _broadcast_task_list(session_id)
-    return JSONResponse({"ok": True})
 
 
 def _pr_list_snapshot(session_id: str) -> list[dict]:
@@ -1770,7 +2244,18 @@ async def pr_detected_from_hook(session_id: str, request: Request):
     if not url:
         return JSONResponse({"ok": False, "error": "url required"}, status_code=400)
     title = (body.get("title") or "").strip()
+    await _record_pr(session_id, url, pr_number, title)
+    return JSONResponse({"ok": True})
 
+
+async def _record_pr(session_id: str, url: str, pr_number, title: str = "") -> None:
+    """Record a PR seen in Bash output and broadcast.  Idempotent on pr_number."""
+    try:
+        pr_number = int(pr_number)
+    except (TypeError, ValueError):
+        return
+    if not url:
+        return
     now = time.time()
     prs = _pr_lists.setdefault(session_id, {})
     existing = prs.get(pr_number)
@@ -1785,7 +2270,6 @@ async def pr_detected_from_hook(session_id: str, request: Request):
             "created_at": now,
         }
     await _broadcast_pr_list(session_id)
-    return JSONResponse({"ok": True})
 
 
 @app.post("/api/sessions/{session_id}/permission-request")
@@ -1807,6 +2291,15 @@ async def permission_request_from_hook(session_id: str, request: Request):
     if not session:
         return JSONResponse({"ok": False, "error": "Session not found"}, status_code=404)
 
+    await _post_permission_card(session_id, tool_name, summary)
+    return JSONResponse({"ok": True})
+
+
+async def _post_permission_card(session_id: str, tool_name: str, summary: str, request_id: str = "") -> None:
+    """A permission card in the transcript (Approve / Allow for session / Deny)."""
+    session = await registry.get(session_id)
+    if not session:
+        return
     entry = {
         "type": "transcript",
         "speaker": "permission",
@@ -1817,19 +2310,11 @@ async def permission_request_from_hook(session_id: str, request: Request):
         "permission": {
             "tool_name": tool_name,
             "summary": summary,
+            **({"request_id": request_id} if request_id else {}),
         },
     }
-    msg = json.dumps(entry)
-    for client_ws in list(_clients.values()):
-        try:
-            await client_ws.send_text(msg)
-        except Exception:
-            pass
-    buf = _transcript_buffers.setdefault(session_id, [])
-    buf.append(entry)
-    if len(buf) > MAX_TRANSCRIPT_BUFFER:
-        _transcript_buffers[session_id] = buf[-MAX_TRANSCRIPT_BUFFER:]
-    return JSONResponse({"ok": True})
+    await _broadcast_json(entry)
+    _buffer_entry_raw(session_id, entry)
 
 
 @app.post("/api/sessions/{session_id}/question")
@@ -1851,41 +2336,49 @@ async def question_from_hook(session_id: str, request: Request):
     if not session:
         return JSONResponse({"ok": False, "error": "Session not found"}, status_code=404)
 
+    await _post_question_card(session_id, {
+        "question": question,
+        "header": body.get("header") or "",
+        "multiSelect": bool(body.get("multiSelect")),
+        "options": options,
+    }, int(body.get("question_index") or 0), int(body.get("question_count") or 1))
+    return JSONResponse({"ok": True})
+
+
+async def _post_question_card(session_id: str, q: dict, index: int, count: int, tool_use_id: str = "") -> None:
+    """A click-to-answer card for one AskUserQuestion question."""
+    session = await registry.get(session_id)
+    if not session:
+        return
+    options = [{"label": o.get("label", ""), "description": o.get("description", "")}
+               for o in (q.get("options") or []) if isinstance(o, dict)]
     entry = {
         "type": "transcript",
         "speaker": "question",
-        "text": question,
+        "text": q.get("question") or "",
         "session_id": session_id,
         "session_name": session.name,
         "ts": time.time(),
         "question": {
-            "question": question,
-            "header": body.get("header") or "",
-            "multiSelect": bool(body.get("multiSelect")),
+            "question": q.get("question") or "",
+            "header": q.get("header") or "",
+            "multiSelect": bool(q.get("multiSelect")),
             "options": options,
-            "question_index": int(body.get("question_index") or 0),
-            "question_count": int(body.get("question_count") or 1),
+            "question_index": index,
+            "question_count": count,
+            **({"tool_use_id": tool_use_id} if tool_use_id else {}),
         },
     }
-    msg = json.dumps(entry)
-    for client_ws in list(_clients.values()):
-        try:
-            await client_ws.send_text(msg)
-        except Exception:
-            pass
-    # Buffer so reconnecting clients still see the open question.
-    buf = _transcript_buffers.setdefault(session_id, [])
-    buf.append(entry)
-    if len(buf) > MAX_TRANSCRIPT_BUFFER:
-        _transcript_buffers[session_id] = buf[-MAX_TRANSCRIPT_BUFFER:]
-    return JSONResponse({"ok": True})
+    await _broadcast_json(entry)
+    # Buffered so reconnecting clients still see the open question.
+    _buffer_entry_raw(session_id, entry)
 
 
 @app.post("/api/sessions/{session_id}/clear-context")
 async def clear_context_session(session_id: str, request: Request):
     """Send /clear to a Claude session to reset conversation context."""
     _require_auth(request)
-    result = await _daemon_ipc({"cmd": "clear-context", "session_id": session_id})
+    result = await _session_action(session_id, "clear")
     if result.get("ok"):
         return JSONResponse({"success": True})
     return JSONResponse({"error": result.get("error", "Clear context failed")}, status_code=500)
@@ -1895,7 +2388,7 @@ async def clear_context_session(session_id: str, request: Request):
 async def compact_session(session_id: str, request: Request):
     """Send /compact to a Claude session to compact conversation context."""
     _require_auth(request)
-    result = await _daemon_ipc({"cmd": "compact", "session_id": session_id})
+    result = await _session_action(session_id, "compact")
     if result.get("ok"):
         return JSONResponse({"success": True})
     return JSONResponse({"error": result.get("error", "Compact failed")}, status_code=500)
@@ -1903,13 +2396,13 @@ async def compact_session(session_id: str, request: Request):
 
 @app.post("/api/sessions/{session_id}/model")
 async def change_model(session_id: str, request: Request):
-    """Switch the Claude model in a session via the /model interactive selector."""
+    """Switch the Claude model in a session (an alias from /api/models)."""
     _require_auth(request)
     body = await request.json()
     model = body.get("model", "")
     if not model:
         return JSONResponse({"error": "model is required"}, status_code=400)
-    result = await _daemon_ipc({"cmd": "change-model", "session_id": session_id, "model": model})
+    result = await _session_action(session_id, "model", model=model)
     if result.get("ok"):
         return JSONResponse({"success": True})
     return JSONResponse({"error": result.get("error", "Model change failed")}, status_code=500)
@@ -1923,7 +2416,7 @@ async def change_effort(session_id: str, request: Request):
     level = body.get("level", "")
     if level not in ("low", "medium", "high", "max", "xhigh"):
         return JSONResponse({"error": "invalid effort level"}, status_code=400)
-    result = await _daemon_ipc({"cmd": "change-effort", "session_id": session_id, "level": level})
+    result = await _session_action(session_id, "effort", level=level)
     if result.get("ok"):
         return JSONResponse({"success": True})
     return JSONResponse({"error": result.get("error", "Effort change failed")}, status_code=500)
@@ -2020,6 +2513,16 @@ async def list_models(request: Request):
     otherwise returns a curated fallback list. Cached for an hour.
     """
     _require_auth(request, "listen")
+    # A session's bridge reports the model choices its Claude Code offers,
+    # which is always current; the API list is for pre-bridge sessions.
+    session_id = request.query_params.get("session_id") or ""
+    session = await registry.get(session_id) if session_id else None
+    options = (session.info.get("model_options") if session else None) or []
+    if options:
+        return JSONResponse({
+            "models": [{"id": o, "display_name": _model_alias_label(o)} for o in options],
+            "source": "session",
+        })
     models = await _fetch_anthropic_models()
     return JSONResponse({"models": models})
 
@@ -2028,6 +2531,10 @@ async def list_models(request: Request):
 async def get_context_usage(session_id: str, request: Request):
     """Get context window usage for a Claude session via daemon IPC."""
     _require_auth(request, "listen")
+    session = await registry.get(session_id)
+    bridged = _bridge_usage_payload(session) if session else None
+    if bridged:
+        return JSONResponse(bridged)
     result = await _daemon_ipc({"cmd": "context-usage", "session_id": session_id})
     if result.get("ok"):
         # Strip the "ok" key from the response — frontend doesn't need it
@@ -2342,13 +2849,7 @@ async def client_ws(ws: WebSocket):
                             connected_session_id = None
                         else:
                             try:
-                                inject_result = await _daemon_ipc({
-                                    "cmd": "inject-text",
-                                    "session_id": connected_session_id,
-                                    "text": text,
-                                })
-                                if not inject_result.get("ok"):
-                                    print(f"inject-text failed for {connected_session_id}: {inject_result.get('error')}")
+                                if not await _deliver_text(connected_session_id, text, source="text"):
                                     continue
                                 # Set agent to thinking state
                                 if _agent:
@@ -2382,7 +2883,16 @@ async def client_ws(ws: WebSocket):
                 #   1 = Allow once
                 #   2 = Allow & don't ask again this session
                 #   Esc or "3" = Deny
-                if connected_session_id:
+                bridged = connected_session_id and await registry.get(connected_session_id)
+                if bridged and bridged.has_bridge:
+                    # The bridge holds the ask open and applies the answer.
+                    _answer_permission(data.get("request_id") or "", (data.get("choice") or "").strip())
+                    bridge_hub.send(connected_session_id, {
+                        "type": "permission.answer",
+                        "request_id": data.get("request_id") or "",
+                        "choice": (data.get("choice") or "").strip(),
+                    })
+                elif connected_session_id:
                     choice = (data.get("choice") or "").strip()
                     if choice in ("allow", "allow_always"):
                         keys = "1" if choice == "allow" else "2"
@@ -2414,7 +2924,15 @@ async def client_ws(ws: WebSocket):
                 # On the FINAL question, Claude Code shows a "Submit (1) /
                 # Cancel (2)" prompt and waits for Enter — `submit_after`
                 # tells us to press Enter after a short delay.
-                if connected_session_id:
+                bridged = connected_session_id and await registry.get(connected_session_id)
+                if bridged and bridged.has_bridge:
+                    bridge_hub.send(connected_session_id, {
+                        "type": "question.answer",
+                        "tool_use_id": data.get("tool_use_id") or "",
+                        "question_index": int(data.get("question_index") or 0),
+                        "label": data.get("label") or "",
+                    })
+                elif connected_session_id:
                     try:
                         option_index = int(data.get("option_index"))
                     except (TypeError, ValueError):
@@ -2633,6 +3151,10 @@ async def _broadcast_sessions():
             await client_ws.send_text(msg)
         except Exception:
             pass
+    for s in sessions:
+        session = await registry.get(s["session_id"])
+        if session:
+            await _push_bridge_clients(session)
 
 
 # --- LiveKit proxy ---

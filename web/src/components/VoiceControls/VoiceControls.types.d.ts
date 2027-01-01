@@ -25,7 +25,8 @@ export interface VoiceControlsProps {
   onConnected: () => void;
   onDisconnected: () => void;
   onInterrupt: () => void;
-  onTerminalOpen: () => void;
+  /** Absent when the session has no terminal vmux can show. */
+  onTerminalOpen?: () => void;
   particleAnalyserRef?: React.MutableRefObject<AnalyserNode | null>;
 }
 
@@ -47,6 +48,7 @@ export interface MicControlsProps {
   onAutoListenChange: (value: boolean) => void;
   onSpeakerMutedChange: (value: boolean) => void;
   onInterrupt: () => void;
-  onTerminalOpen: () => void;
+  /** Absent when the session has no terminal vmux can show. */
+  onTerminalOpen?: () => void;
   particleAnalyserRef?: React.MutableRefObject<AnalyserNode | null>;
 }

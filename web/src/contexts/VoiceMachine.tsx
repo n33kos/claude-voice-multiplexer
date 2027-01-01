@@ -41,12 +41,15 @@ export function VoiceMachineProvider({
   agentState,
   posture,
   userCommitSeq,
+  userSpeaking = false,
   children,
 }: {
   agentState: AgentState;
   posture: MicMode;
   /** Increments each time the user commits an utterance (a new user transcript). */
   userCommitSeq: number;
+  /** The relay hears the user mid-utterance: keep the mic live. */
+  userSpeaking?: boolean;
   children: ReactNode;
 }) {
   // VoiceTurn keeps the transient flags (talk-over, wake listen) and clears
@@ -56,13 +59,14 @@ export function VoiceMachineProvider({
   const { manualOverride, wakeActive } = useSyncExternalStore(subscribe, () => turn.state);
 
   useEffect(() => {
+    turn.setUserSpeaking(userSpeaking);
     turn.update(agentState, userCommitSeq);
-  }, [turn, agentState, userCommitSeq]);
+  }, [turn, agentState, userCommitSeq, userSpeaking]);
 
   // The phase is derived during render from the current props, so a posture
   // or agent-state change is reflected in the same render (the mic effect in
   // MicControls must never see a stale micShouldBeLive).
-  const derived = deriveVoiceState(agentState, posture, manualOverride, wakeActive);
+  const derived = deriveVoiceState(agentState, posture, manualOverride, wakeActive, userSpeaking);
 
   const beginTalkOver = useCallback(() => turn.beginTalkOver(), [turn]);
   const triggerWake = useCallback(() => turn.triggerWake(), [turn]);

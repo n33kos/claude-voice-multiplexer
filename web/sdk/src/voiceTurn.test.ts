@@ -25,6 +25,42 @@ describe("deriveVoiceState", () => {
   });
 });
 
+describe("the user holds the floor mid-utterance", () => {
+  it("keeps an open mic live when Claude starts working mid-sentence", () => {
+    const d = deriveVoiceState("thinking", "active", false, false, true);
+    expect(d.micShouldBeLive).toBe(true);
+    expect(d.phase).toBe("user_talkover");
+  });
+
+  it("keeps a wake listen live through Claude's activity", () => {
+    const t = new VoiceTurn("wake");
+    t.update("idle", 0);
+    t.triggerWake();
+    t.setUserSpeaking(true);
+    t.update("thinking", 0);
+    expect(t.state.micShouldBeLive).toBe(true);
+    t.setUserSpeaking(false);
+    expect(t.state.micShouldBeLive).toBe(false);
+    expect(t.state.wakeActive).toBe(false);
+  });
+
+  it("never opens a muted mic", () => {
+    expect(deriveVoiceState("thinking", "muted", false, false, true).micShouldBeLive).toBe(false);
+    expect(deriveVoiceState("idle", "wake", false, false, true).micShouldBeLive).toBe(false);
+  });
+
+  it("hands the mic back to Claude's turn once the utterance is transcribed", () => {
+    const t = new VoiceTurn("active");
+    t.update("idle", 0);
+    t.setUserSpeaking(true);
+    t.update("thinking", 0);
+    expect(t.state.micShouldBeLive).toBe(true);
+    t.setUserSpeaking(false);
+    t.update("thinking", 1);
+    expect(t.state.micShouldBeLive).toBe(false);
+  });
+});
+
 describe("VoiceTurn", () => {
   it("talk-over lasts until Claude's turn ends", () => {
     const t = new VoiceTurn("active");

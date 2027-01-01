@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { sessionCan } from "@vmux/client";
 import { useRelay } from "./hooks/useRelay";
 import { useLiveKit } from "./hooks/useLiveKit";
 import {
@@ -101,7 +102,10 @@ export default function App() {
   const auth = useAuth();
   const relay = useRelay(auth.authenticated);
   const livekit = useLiveKit();
-  const contextUsage = useContextUsage(relay.connectedSessionId);
+  // Bridge sessions push usage live; others are polled.
+  const polledUsage = useContextUsage(relay.connectedSessionId);
+  const contextUsage =
+    (relay.connectedSessionId ? (relay.usage[relay.connectedSessionId] as typeof polledUsage) : null) ?? polledUsage;
   const { settings, updateSettings } = useSettings();
   // Lifted mic mode: source of truth shared with VoiceBar visualizer and
   // useChime so chime gating reflects the actual user-listening state,
@@ -119,6 +123,9 @@ export default function App() {
   // skip re-renders when nothing else changes.  Inline arrow fns get a new
   // identity every render and defeat React.memo.
   const handleCaptureTerminal = useCallback(() => setTerminalOpen(true), []);
+  // Hand-started sessions have no tmux pane vmux can show.
+  const connectedSession = relay.sessions.find((s) => s.session_id === relay.connectedSessionId);
+  const terminalAvailable = sessionCan(connectedSession, "terminal");
   const particleAnalyserRef = useRef<AnalyserNode | null>(null);
   const [sessionsExpanded, setSessionsExpanded] = useState(
     !relay.connectedSessionId,
@@ -179,8 +186,12 @@ export default function App() {
     });
   }, []);
 
+  const listedSessions = useMemo(
+    () => (settings.showOtherSessions ? relay.sessions : relay.sessions.filter((s) => s.managed)),
+    [relay.sessions, settings.showOtherSessions],
+  );
   const sortedSessions = useSortedSessions(
-    relay.sessions,
+    listedSessions,
     relay.connectedSessionId,
     unreadSessions,
   );
@@ -286,6 +297,7 @@ export default function App() {
       agentState={relay.agentStatus.state}
       posture={micMode}
       userCommitSeq={userCommitSeq}
+      userSpeaking={relay.userSpeaking}
     >
       {settings.showParticles && (
         <ParticleNetwork
@@ -347,7 +359,7 @@ export default function App() {
             onSendText={relay.sendTextMessage}
             onAnswerQuestion={relay.answerQuestion}
             onAnswerPermission={relay.answerPermission}
-            onCaptureTerminal={handleCaptureTerminal}
+            onCaptureTerminal={terminalAvailable ? handleCaptureTerminal : undefined}
           />
         )}
 
@@ -409,7 +421,7 @@ export default function App() {
                     relay.cancelTts(relay.connectedSessionId);
                   }
                 }}
-                onTerminalOpen={() => setTerminalOpen(true)}
+                onTerminalOpen={terminalAvailable ? () => setTerminalOpen(true) : undefined}
                 particleAnalyserRef={particleAnalyserRef}
               />
             </Suspense>
@@ -418,6 +430,7 @@ export default function App() {
         {settings.showContextBar && (
           <ContextBar
             usage={contextUsage}
+            sessionId={relay.connectedSessionId}
             alwaysShow
             fields={settings.contextBarFields}
             onChangeModel={
@@ -425,7 +438,7 @@ export default function App() {
                 ? (model) => relay.changeModel(relay.connectedSessionId!, model)
                 : undefined
             }
-            effortLevel={settings.effortLevel}
+            effortLevel={(contextUsage?.effort as typeof settings.effortLevel | undefined) ?? settings.effortLevel}
             onChangeEffort={
               relay.connectedSessionId
                 ? async (level) => {
