@@ -54,7 +54,7 @@ The plugin is a Claude Code hooks module that runs inside every session and talk
 
 The relay session id is `sha256(cwd)[:12]`. Sessions vmux spawns carry `VMUX_MANAGED=<tmux session>`; the relay offers kill, restart, hard interrupt and the terminal view only for those (`capabilities` in the session list). A Claude started by hand still gets voice, permissions, questions, model/effort and usage, and shows under "Other sessions" (hide it in Settings, or turn off the plugin option "Connect sessions vmux didn't start").
 
-Permission prompts: while a web client watches the session, the bridge holds the prompt, posts a card, speaks it, and shows Allow / Always / Deny / Dialog above the terminal prompt; whichever answers first wins. Questions (AskUserQuestion) race the terminal dialog the same way.
+Permission prompts: the bridge steps in only when Claude Code is about to ask a person (`classic.PermissionRequest`), so rules and the auto-mode classifier decide first. While a web client watches the session, it posts a card and speaks it, next to the terminal's own dialog; whichever is answered first wins. Claude Code takes a plan's approval only from its own dialog, so for that the relay presses the key, in sessions vmux runs. Questions (AskUserQuestion) race the terminal dialog the same way.
 
 Note: switching model or effort from the web app runs Claude Code's own `/model` and `/effort`, which also save the choice as your default for new sessions.
 
@@ -140,16 +140,21 @@ vmux update-if-newer            # apply update from plugin cache
 vmux shutdown                   # stop daemon and all services
 ```
 
-### 3. Tools Claude Can Call (registered by the bridge)
+### 3. Showing Code, Images and Files
 
-| Tool                 | Description                                                                     |
-| -------------------- | ------------------------------------------------------------------------------- |
-| `relay_code_block`   | Push a code snippet or diff to the transcript.                                  |
-| `relay_file`         | Relay a file directly to the web app (no token cost).                           |
-| `relay_image`        | Relay an image directly to the web app.                                         |
-| `generate_auth_code` | Generate a 6-digit pairing code for authorizing a new device.                  |
+Nothing to call: the web app shows what Claude Code itself produces.
 
-Replies are spoken automatically; there is nothing for Claude to call. The relay still serves the old MCP tools at `/mcp/sse` for sessions running a pre-6.0 plugin.
+| Claude Code produces | In the web app |
+| --- | --- |
+| Markdown in a reply | Rendered (GFM: tables, task lists, fenced code with highlighting) |
+| `![caption](/path/to/file)` in a reply | The file, in place. Works for any local file |
+| The `SendUserFile` tool | The files with their caption, whether or not Claude Code's own upload succeeds |
+| An image in a tool result (reading a screenshot, an MCP tool) | In that tool call's expandable output |
+| A plan to approve | The plan, with a card to approve it |
+
+Images, video, audio, markdown, source files and HTML pages show inline; anything else gets open and download links. The relay keeps a copy of each file (`relay-server/media.py`, in `~/.claude/voice-multiplexer/media`, up to 30 days and 2 GB) and serves it at `/api/media/<hash>` to paired devices only. HTML runs sandboxed.
+
+The bridge registers one tool, `generate_auth_code`, for pairing a new device. The relay still serves the old MCP tools at `/mcp/sse` for sessions running a pre-6.0 plugin.
 
 ### 4. Relay Server (`relay-server/`)
 
@@ -450,7 +455,6 @@ claude-voice-multiplexer/
 ├── hooks/
 │   ├── hooks.json                       # Names the bridge module
 │   └── bridge.tsx                       # The in-session bridge (hooks module)
-├── types/index.d.ts                     # The bridge's $.state contract
 ├── README.md
 ├── daemon/
 │   ├── vmuxd.py                         # Main daemon process
@@ -468,6 +472,7 @@ claude-voice-multiplexer/
 ├── relay-server/
 │   ├── server.py                        # FastAPI server + session control endpoints
 │   ├── bridge.py                        # Command queues for the bridge plugin
+│   ├── media.py                         # Files and images Claude showed
 │   ├── mcp_tools.py                     # Legacy MCP tools (pre-6.0 plugins)
 │   ├── livekit_agent.py                 # LiveKit agent (VAD, STT, TTS)
 │   ├── audio.py                         # Whisper/Kokoro clients

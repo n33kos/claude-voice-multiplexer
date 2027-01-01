@@ -81,7 +81,8 @@ function getLastInteraction(
     if (
       entries[i].speaker === "user" ||
       entries[i].speaker === "claude" ||
-      entries[i].speaker === "code"
+      entries[i].speaker === "code" ||
+      entries[i].speaker === "media"
     ) {
       return entries[i].timestamp;
     }

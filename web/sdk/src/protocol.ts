@@ -104,6 +104,8 @@ export interface PermissionRequest {
   summary?: string;
   /** Identifies the held permission prompt (bridge sessions). */
   request_id?: string;
+  /** The answers this prompt takes; all of them when absent. */
+  choices?: PermissionChoice[];
 }
 
 export type PermissionChoice = "allow" | "allow_always" | "deny";
@@ -116,8 +118,20 @@ export type Speaker =
   | "code"
   | "file"
   | "image"
+  | "media"
   | "question"
   | "permission";
+
+export type MediaKind = "image" | "video" | "audio" | "pdf" | "html" | "markdown" | "text" | "file";
+
+/** A file or image Claude showed. `url` is a path on the relay and needs the client's auth. */
+export interface MediaItem {
+  url: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: MediaKind;
+}
 
 export interface TranscriptEntry {
   speaker: Speaker;
@@ -142,7 +156,11 @@ export interface TranscriptEntry {
     result_text: string;
     lines_total: number;
     truncated: boolean;
+    /** Images the tool returned. */
+    media?: MediaItem[];
   };
+  /** What a "media" entry shows; its text is the caption. */
+  media?: MediaItem[];
   /** Streamed assistant messages: every delta of one message shares this id
    *  and is appended to the same entry (see transcript.ts). */
   message_id?: string;
@@ -242,7 +260,7 @@ export type ServerMessage =
   | { type: "pr_list"; session_id: string; prs: PREntry[] }
   | { type: "agent_status"; state: AgentState; activity?: string | null; disable_auto_listen?: boolean; agent_id?: string; agent_type?: string; tool_use_id?: string; tool_name?: string }
   | { type: "agent_state"; state: AgentState }
-  | { type: "tool_result"; session_id: string; tool_use_id: string; result_text?: string; lines_total?: number; truncated?: boolean }
+  | { type: "tool_result"; session_id: string; tool_use_id: string; result_text?: string; lines_total?: number; truncated?: boolean; media?: MediaItem[] }
   | { type: "terminal_snapshot"; session_id: string; content?: string | null; error?: string; timestamp?: number }
   | { type: "terminal_data"; data: string }
   | { type: "session_metadata_updated"; metadata: ServerSessionMetadata }

@@ -10,32 +10,32 @@
 // It replaces the old shell hooks, the MCP server, the statusline scraping and
 // the daemon's tmux keystrokes.
 
-import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { PendingAsk } from '../types'
-
 const PLUGIN = 'voice-multiplexer'
-const pendingAtom = atom({ plugin: 'voice-multiplexer', key: 'pending' } as const, null as PendingAsk | null)
 
 const VOICE_INSTRUCTIONS = `You are being driven through Voice Multiplexer — replies are spoken aloud after each turn. Optimize for the ear:
 
 - Default to short, conversational prose. One or two sentences when you can.
 - Skip preamble ("Great question!", "Sure, I'll do that for you"). Just answer.
-- Save bullets, headers, tables for when the user explicitly asks for structure or you're showing code, diffs, or data via relay_code_block.
+- Save bullets, headers, tables for when the user explicitly asks for structure or you're showing code, diffs, or data.
 - For long answers: give a one-line summary, then offer to expand if they want more.
 - Don't volunteer big code dumps unless asked — narrate intent, render code only when it earns its space.
-- Markdown is fine when it carries meaning; avoid it when it'd just narrate longer.`
+- Markdown is fine when it carries meaning; avoid it when it'd just narrate longer.
+- The user reads your replies in a web chat that renders markdown. Put code in fenced blocks with a language; they are shown, not read aloud.
+- To show a local image or file (screenshot, video, document, page), embed it in the reply by absolute path: ![short caption](/absolute/path.png), or ![short caption](</path with spaces.png>). It works for any file type, and the caption is what's spoken.`
 
 const VOICE_REMINDER =
-  "Voice mode. Keep replies short and conversational — one or two sentences when possible. No bullets, headers, or tables unless asked or you're rendering code/data. Skip preamble."
+  "Voice mode. Keep replies short and conversational — one or two sentences when possible. No bullets, headers, or tables unless asked or you're rendering code/data. Skip preamble. Show local images and files with ![caption](/absolute/path)."
 
 const MAX_RESULT_LINES = 200
 const MAX_RESULT_CHARS = 8000
+const MAX_IMAGE_CHARS = 8_000_000
 const PR_URL = /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/([0-9]+)/
 
 type Event = { type: string; [key: string]: unknown }
 type Command = { seq: number; type: string; [key: string]: any }
+type PermissionWait = { call: string; resolve: (choice: string) => void }
 type QuestionWait = {
   count: number
   answers: Record<number, string>
@@ -46,6 +46,7 @@ type QuestionWait = {
 // re-runs session.start and so re-registers.
 const bridge = {
   relay: 'http://127.0.0.1:3100',
+  cwd: '',
   connectUnmanaged: true,
   secret: '',
   sessionId: '',
@@ -65,9 +66,8 @@ const bridge = {
 }
 
 // Permission prompts held open for the web app: request id → resolver.
-const permissionWaits = new Map<string, (choice: string) => void>()
+const permissionWaits = new Map<string, PermissionWait>()
 // Tools the user allowed for the rest of the session from the web app.
-const allowedForSession = new Set<string>()
 // AskUserQuestion calls waiting on the web app: tool_use_id → answers so far.
 const questionWaits = new Map<string, QuestionWait>()
 // Agent tool calls not yet matched to the SubagentStart that follows them.
@@ -102,12 +102,15 @@ async function connect($: EngineInterface): Promise<void> {
   if (await registerBridge($)) {
     await refreshInfo($)
     await reportUsage($)
-    if (!bridge.polling) void pollLoop($)
   }
+  // Also after a failed first try: the relay may still be starting, and the loop registers once it's up.
+  if (!bridge.stopped && !bridge.polling) void pollLoop($)
 }
 
 async function registerBridge($: EngineInterface): Promise<boolean> {
-  const cwd = await $.session.cwd()
+  // The project root, kept from the first registration: it names the session on
+  // the relay, and a shell `cd` or a later move must not turn it into another one.
+  const cwd = (bridge.cwd ||= await $.session.root())
   const model = await $.session.model()
   const { options } = await modelChoices($)
   try {
@@ -205,7 +208,7 @@ function stop(): void {
   bridge.stopped = true
   bridge.registered = false
   bridge.queue.length = 0
-  for (const resolve of permissionWaits.values()) resolve('terminal')
+  for (const wait of permissionWaits.values()) wait.resolve('terminal')
   permissionWaits.clear()
 }
 
@@ -280,7 +283,7 @@ async function runCommand($: EngineInterface, c: Command): Promise<void> {
       await refreshInfo($)
       return
     case 'permission.answer':
-      permissionWaits.get(c.request_id)?.(c.choice)
+      permissionWaits.get(c.request_id)?.resolve(c.choice)
       return
     case 'question.answer':
       answerQuestion(c.tool_use_id, c.question_index ?? 0, c.label ?? '')
@@ -403,6 +406,11 @@ function resultText(tool: string, r: any): string {
     return text
   }
   if (typeof result === 'string') return result
+  // Image bytes are sent as images, not as text.
+  if (tool === 'Read' && result?.type === 'image') return ''
+  if (Array.isArray(result)) {
+    return result.map((b: any) => (b?.type === 'text' ? b.text : b?.type === 'image' ? '' : JSON.stringify(b))).filter(Boolean).join('\n')
+  }
   if (typeof r?.text === 'string') return r.text
   if (typeof r?.deny === 'string') return r.deny
   try {
@@ -410,6 +418,18 @@ function resultText(tool: string, r: any): string {
   } catch {
     return ''
   }
+}
+
+/** Images a tool returned, by path where there is one: the relay shares this disk. */
+function resultImages(tool: string, input: any, r: any): { path?: string; data?: string; mime?: string }[] {
+  const result = r?.result
+  if (tool === 'Read') return result?.type === 'image' && input.file_path ? [{ path: String(input.file_path) }] : []
+  const blocks = Array.isArray(result) ? result : Array.isArray(result?.content) ? result.content : []
+  return blocks
+    .filter((b: any) => b?.type === 'image')
+    .map((b: any) => ({ data: b.source?.data ?? b.data, mime: b.source?.media_type ?? b.mimeType }))
+    .filter((b: any) => typeof b.data === 'string' && b.data.length < MAX_IMAGE_CHARS)
+    .slice(0, 10)
 }
 
 function truncate(text: string): { text: string; lines: number; truncated: boolean } {
@@ -440,11 +460,10 @@ async function askRemotely($: EngineInterface, tool: string, input: unknown, sig
   const requestId = newId()
   const summary = permissionSummary(tool, input)
   const choice = new Promise<string>(resolve => {
-    permissionWaits.set(requestId, resolve)
+    permissionWaits.set(requestId, { call: callKey(tool, input), resolve })
     // The call was abandoned (interrupted, or answered elsewhere): let go.
     signal.addEventListener('abort', () => resolve('abandoned'), { once: true })
   })
-  await update($, pendingAtom, () => ({ requestId, tool, summary }))
   emit($, {
     type: 'permission.ask',
     request_id: requestId,
@@ -464,9 +483,25 @@ async function askRemotely($: EngineInterface, tool: string, input: unknown, sig
     else if (next.remote !== undefined) answer = next.remote
   }
   permissionWaits.delete(requestId)
-  await update($, pendingAtom, p => (p?.requestId === requestId ? null : p))
   emit($, { type: 'permission.resolved', request_id: requestId, decision: answer })
   return answer
+}
+
+/** Names a call by what it does: a permission request doesn't carry the call's id. */
+function callKey(tool: string, input: any): string {
+  return `${tool}\n${permissionSummary(tool, input ?? {})}`
+}
+
+/** The call went ahead or was refused, so its prompt was answered in the terminal: close the web card. */
+function settlePermission(tool: string, input: any): void {
+  const call = callKey(tool, input)
+  for (const wait of permissionWaits.values()) if (wait.call === call) wait.resolve('abandoned')
+}
+
+/** "Allow for session": the rules Claude Code's own dialog would offer, kept to this session. */
+function sessionRules(tool: string, suggestions: any): any {
+  if (Array.isArray(suggestions) && suggestions.length) return suggestions.map(s => ({ ...s, destination: 'session' }))
+  return [{ type: 'addRules', rules: [{ toolName: tool }], behavior: 'allow', destination: 'session' }]
 }
 
 /** One long-poll for the web app's answer: a choice, undefined (ask again), or 'terminal' when the relay is gone. */
@@ -484,57 +519,10 @@ async function waitForAnswer($: EngineInterface, requestId: string): Promise<str
   }
 }
 
-async function answerFromBand($: EngineInterface, requestId: string, choice: string): Promise<void> {
-  permissionWaits.get(requestId)?.(choice)
-  await update($, pendingAtom, p => (p?.requestId === requestId ? null : p))
-}
-
 // ---------------------------------------------------------------------------
 // Tools Claude can call
 
 const TOOLS = [
-  {
-    name: 'relay_code_block',
-    title: 'Show code',
-    isReadOnly: true,
-    description:
-      'Show a code block in the vmux web transcript (not spoken). Use for code, diffs or data the user should see rather than hear.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        code: { type: 'string' },
-        filename: { type: 'string' },
-        language: { type: 'string' },
-      },
-      required: ['code'],
-    },
-  },
-  {
-    name: 'relay_image',
-    title: 'Show image',
-    isReadOnly: true,
-    description: 'Show a local image (JPEG, PNG, GIF, WebP, SVG, BMP) in the vmux web transcript.',
-    inputSchema: {
-      type: 'object',
-      properties: { file_path: { type: 'string', description: 'Absolute path to the image' } },
-      required: ['file_path'],
-    },
-  },
-  {
-    name: 'relay_file',
-    title: 'Show file',
-    isReadOnly: true,
-    description:
-      "Show a file's contents in the vmux web transcript with syntax highlighting, without reading it into the conversation.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        file_path: { type: 'string', description: 'Absolute path to the file' },
-        read_aloud: { type: 'boolean', description: 'Also speak it (default false)' },
-      },
-      required: ['file_path'],
-    },
-  },
   {
     name: 'generate_auth_code',
     title: 'Pairing code',
@@ -547,41 +535,23 @@ async function registerTools($: EngineInterface): Promise<void> {
   for (const tool of TOOLS) {
     try {
       await $.tool.register(tool as any)
-    } catch {
-      // registered already (a reload)
+    } catch (err) {
+      $.ui.log(`vmux: could not register ${tool.name}: ${err}`, { to: 'debug' })
     }
   }
 }
 
-async function runTool($: EngineInterface, name: string, input: any): Promise<string> {
+async function pairingCode($: EngineInterface): Promise<string> {
   if (!bridge.registered) return 'vmux relay is not connected.'
-  const cwd = await $.session.cwd()
-  const abs = (p: string) => (p.startsWith('/') ? p : `${cwd}/${p}`)
-  switch (name) {
-    case 'relay_code_block':
-      emit($, { type: 'code', code: input.code ?? '', filename: input.filename ?? '', language: input.language ?? '' })
-      return 'OK'
-    case 'relay_image':
-      if (!(await $.fs.exists(abs(input.file_path)))) return `File not found: ${input.file_path}`
-      emit($, { type: 'image', path: abs(input.file_path) })
-      return `OK: ${basename(input.file_path)}`
-    case 'relay_file':
-      if (!(await $.fs.exists(abs(input.file_path)))) return `File not found: ${input.file_path}`
-      emit($, { type: 'file', path: abs(input.file_path), read_aloud: Boolean(input.read_aloud) })
-      return `OK: ${basename(input.file_path)}`
-    case 'generate_auth_code': {
-      const res = await $.http.fetch(`${bridge.relay}/api/auth/bridge-code`, {
-        method: 'POST',
-        headers: headers(),
-        timeoutMs: 5000,
-        body: '{}',
-      })
-      const body = safeJson(res.text)
-      if (!body.code) return body.message ?? 'Could not generate a code.'
-      return `Pairing code: ${body.code} (expires in ${body.expires_in} seconds)`
-    }
-  }
-  return `Unknown tool ${name}`
+  const res = await $.http.fetch(`${bridge.relay}/api/auth/bridge-code`, {
+    method: 'POST',
+    headers: headers(),
+    timeoutMs: 5000,
+    body: '{}',
+  })
+  const body = safeJson(res.text)
+  if (!body.code) return body.message ?? 'Could not generate a code.'
+  return `Pairing code: ${body.code} (expires in ${body.expires_in} seconds)`
 }
 
 // ---------------------------------------------------------------------------
@@ -593,8 +563,6 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
-    // A reload drops the resolvers; a band left from before can't be answered.
-    await update($, pendingAtom, () => null)
     await registerTools($)
     await connect($)
     return result
@@ -624,7 +592,7 @@ export const register: Register = (on, options) => {
       bridge.turnId = ''
       if (e.isAborted) {
         // Nobody will answer prompts for a turn that's gone.
-        for (const resolve of permissionWaits.values()) resolve('deny')
+        for (const wait of permissionWaits.values()) wait.resolve('deny')
       }
       emit($, { type: 'turn.complete', aborted: Boolean(e.isAborted) })
     }
@@ -695,6 +663,11 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
+    // A plan is the dialog's own content; the web app would otherwise show a bare prompt.
+    if (tool === 'ExitPlanMode' && typeof input.plan === 'string' && input.plan.trim()) {
+      emit($, { type: 'assistant.text', text: input.plan, spoken: 'I have a plan ready for you to review.', message_id: e.tool_use_id })
+    }
+
     emit($, {
       type: 'tool.start',
       tool_name: tool,
@@ -703,15 +676,24 @@ export const register: Register = (on, options) => {
       agent_id: e.agentId ?? '',
     })
     const r = await next(e)
+    settlePermission(tool, input)
     const out = truncate(resultText(tool, r))
     emit($, {
       type: 'tool.end',
       tool_name: tool,
       tool_use_id: e.tool_use_id ?? '',
       result_text: out.text,
+      images: resultImages(tool, input, r),
       lines_total: out.lines,
       truncated: out.truncated,
     })
+
+    // Claude Code's own way to hand the user a file. The copy on this disk is
+    // shown whether or not its upload for the Claude apps went through.
+    if ((tool as string) === 'SendUserFile') {
+      const paths = ((r as any)?.result?.attachments ?? []).map((a: any) => a.path).filter(Boolean)
+      if (paths.length) emit($, { type: 'media', paths, caption: String(input.caption ?? '') })
+    }
 
     if (tool === 'Bash') {
       const m = out.text.match(PR_URL)
@@ -726,30 +708,29 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  on('tool.check', async ($, e, next) => {
-    const verdict = await next(e)
+  // Fires only when Claude Code is about to ask a person: after its rules, its
+  // mode and, in auto mode, the classifier have had their say. (`tool.check` is
+  // too early: an "ask" there is often one the classifier goes on to settle.)
+  on('classic.PermissionRequest', async ($, e, next) => {
+    const settled = await next(e)
     // AskUserQuestion's dialog is its own prompt; the question card covers it.
-    if (verdict.decision !== 'ask' || e.tool === 'AskUserQuestion') return verdict
-    // vmux's own display tools only show things in the web app.
-    if (e.tool.startsWith(`mcp__${PLUGIN}__relay_`)) return { decision: 'allow', reason: 'vmux display tool' } as any
-    if (allowedForSession.has(e.tool)) return { decision: 'allow', reason: 'Allowed for this session from vmux' } as any
-    if (!bridge.registered || bridge.clients === 0) return verdict
-    const answer = await askRemotely($, e.tool, e.input, next.signal)
-    if (answer === 'allow') return { decision: 'allow', reason: 'Approved from vmux' } as any
+    if ((settled as any)?.decision || e.tool_name === 'AskUserQuestion') return settled
+    if (!bridge.registered || bridge.clients === 0) return settled
+    const answer = await askRemotely($, e.tool_name, e.tool_input, next.signal)
+    if (answer === 'allow') return { decision: { behavior: 'allow' } }
     if (answer === 'allow_always') {
-      allowedForSession.add(e.tool)
-      return { decision: 'allow', reason: 'Allowed for this session from vmux' } as any
+      return { decision: { behavior: 'allow', updatedPermissions: sessionRules(e.tool_name, e.permission_suggestions) } }
     }
-    if (answer === 'deny') return { decision: 'deny', reason: 'Denied from vmux' } as any
-    return verdict // 'terminal': show Claude Code's own dialog
+    if (answer === 'deny') return { decision: { behavior: 'deny', message: 'Denied from vmux' } }
+    return settled // 'terminal' or 'abandoned': Claude Code's own dialog
   })
 
-  for (const tool of TOOLS) {
-    on('tool.run', { tool: `mcp__${PLUGIN}__${tool.name}` as any }, async ($, e) => {
-      const text = await runTool($, tool.name, e as any)
-      return { result: text } as any
-    })
-  }
+  on('tool.run', async ($, e, next) => {
+    settlePermission(e.tool, e)
+    return next(e)
+  })
+
+  on('tool.run', { tool: `mcp__${PLUGIN}__generate_auth_code` as any }, async $ => ({ result: await pairingCode($) }) as any)
 
   // --- classic events: subagents, compaction, tasks -------------------------
 
@@ -826,26 +807,5 @@ export const register: Register = (on, options) => {
       subject: t.task_subject ?? t.task?.subject ?? '',
     })
     return next(e)
-  })
-
-  // --- the band above the prompt while the web app holds a permission ask ---
-
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const pending = await read($, pendingAtom)
-    if (!pending) return next(e)
-    const { Box, Button, Text } = $.ui.resolve(e)
-    const id = pending.requestId
-    return (
-      <Box gap="sm">
-        <Text>
-          vmux: allow {pending.tool}
-          {pending.summary ? ` (${pending.summary.slice(0, 60)})` : ''}? Answer here or in the web app.
-        </Text>
-        <Button key="allow" label="Allow" onPress={() => answerFromBand($, id, 'allow')} />
-        <Button key="always" label="Always" onPress={() => answerFromBand($, id, 'allow_always')} />
-        <Button key="deny" label="Deny" onPress={() => answerFromBand($, id, 'deny')} />
-        <Button key="dialog" label="Dialog" onPress={() => answerFromBand($, id, 'terminal')} />
-      </Box>
-    )
   })
 }

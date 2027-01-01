@@ -1,6 +1,6 @@
 {
   "name": "@vmux/client",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Client SDK for the Claude Voice Multiplexer relay: sessions, transcript, speech timing, audio and voice.",
   "type": "module",
   "exports": {

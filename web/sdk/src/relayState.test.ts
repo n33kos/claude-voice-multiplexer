@@ -54,3 +54,15 @@ describe("sessionCan", () => {
     expect(sessionCan({ capabilities: ["prompt"] }, "prompt")).toBe(true);
   });
 });
+
+describe("files and images", () => {
+  const item = { url: "/api/media/" + "a".repeat(32) + ".png", name: "shot.png", mime: "image/png", size: 3, kind: "image" };
+
+  it("keeps the files of a media entry, live and replayed", () => {
+    const msg = { type: "transcript", speaker: "media", text: "A shot", session_id: "s1", ts: 1, media: [item] };
+    const live = reduceServerMessage(initialRelayState(), msg as never);
+    expect(live.transcripts.s1[0]).toMatchObject({ speaker: "media", text: "A shot", media: [item] });
+    const replayed = reduceServerMessage(initialRelayState(), { type: "transcript_sync", session_id: "s1", entries: [msg] } as never);
+    expect(replayed.transcripts.s1[0].media).toEqual([item]);
+  });
+});

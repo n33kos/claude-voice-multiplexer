@@ -1,62 +1,14 @@
 import { memo, useEffect, useRef, useState, useMemo } from "react";
 import type { CSSProperties } from "react";
 import classNames from "classnames";
-import hljs from "highlight.js/lib/core";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { hljs } from "./highlight";
 import { sessionHue } from "../../utils/sessionHue";
 import { useStickToBottom } from "../../hooks/useStickToBottom";
 import type { TranscriptProps } from "./Transcript.types";
 import { TaskListPanel } from "../TaskListPanel/TaskListPanel";
 import { SessionPRList } from "../SessionPRList/SessionPRList";
+import { CodeBlock, Markdown, MediaView } from "./MessageContent";
 import styles from "./Transcript.module.scss";
-import "highlight.js/styles/github-dark.min.css";
-
-// Register common languages for syntax highlighting
-import javascript from "highlight.js/lib/languages/javascript";
-import typescript from "highlight.js/lib/languages/typescript";
-import python from "highlight.js/lib/languages/python";
-import bash from "highlight.js/lib/languages/bash";
-import json from "highlight.js/lib/languages/json";
-import css from "highlight.js/lib/languages/css";
-import scss from "highlight.js/lib/languages/scss";
-import xml from "highlight.js/lib/languages/xml";
-import yaml from "highlight.js/lib/languages/yaml";
-import diff from "highlight.js/lib/languages/diff";
-import sql from "highlight.js/lib/languages/sql";
-import rust from "highlight.js/lib/languages/rust";
-import go from "highlight.js/lib/languages/go";
-import ruby from "highlight.js/lib/languages/ruby";
-import markdown from "highlight.js/lib/languages/markdown";
-
-hljs.registerLanguage("javascript", javascript);
-hljs.registerLanguage("js", javascript);
-hljs.registerLanguage("jsx", javascript);
-hljs.registerLanguage("typescript", typescript);
-hljs.registerLanguage("ts", typescript);
-hljs.registerLanguage("tsx", typescript);
-hljs.registerLanguage("python", python);
-hljs.registerLanguage("py", python);
-hljs.registerLanguage("bash", bash);
-hljs.registerLanguage("sh", bash);
-hljs.registerLanguage("shell", bash);
-hljs.registerLanguage("json", json);
-hljs.registerLanguage("css", css);
-hljs.registerLanguage("scss", scss);
-hljs.registerLanguage("html", xml);
-hljs.registerLanguage("xml", xml);
-hljs.registerLanguage("yaml", yaml);
-hljs.registerLanguage("yml", yaml);
-hljs.registerLanguage("diff", diff);
-hljs.registerLanguage("patch", diff);
-hljs.registerLanguage("sql", sql);
-hljs.registerLanguage("rust", rust);
-hljs.registerLanguage("rs", rust);
-hljs.registerLanguage("go", go);
-hljs.registerLanguage("ruby", ruby);
-hljs.registerLanguage("rb", ruby);
-hljs.registerLanguage("markdown", markdown);
-hljs.registerLanguage("md", markdown);
 
 /**
  * Split a long text into paragraphs of ~2-3 sentences for readability.
@@ -105,46 +57,6 @@ function linkify(text: string): (string | React.ReactElement)[] {
   }
 
   return parts.length > 0 ? parts : [text];
-}
-
-/** Check if a filename looks like a real file path (has extension or path separator). */
-function isFilePath(name: string): boolean {
-  return /\.[a-zA-Z0-9]+$/.test(name) || name.includes("/");
-}
-
-function resolveFilePath(filename: string, cwd?: string): string | null {
-  if (!filename || !isFilePath(filename)) return null;
-  if (filename.startsWith("/")) return filename;
-  if (filename.startsWith("~/")) return filename;
-  if (cwd) return `${cwd.replace(/\/$/, "")}/${filename}`;
-  return null;
-}
-
-function CodeBlock({ code, filename, language, cwd }: { code: string; filename?: string; language?: string; cwd?: string }) {
-  const highlighted = useMemo(() => {
-    if (language && hljs.getLanguage(language)) {
-      return hljs.highlight(code, { language }).value;
-    }
-    // Auto-detect if no language specified
-    const result = hljs.highlightAuto(code);
-    return result.value;
-  }, [code, language]);
-
-  const absolutePath = filename ? resolveFilePath(filename, cwd) : null;
-  const vscodeUrl = absolutePath ? `vscode://file${absolutePath.startsWith("/") ? "" : "/"}${absolutePath}` : null;
-
-  return (
-    <div className={styles.CodeBlockRow}>
-      {filename && (
-        vscodeUrl
-          ? <a href={vscodeUrl} className={styles.CodeFilename}>{filename}</a>
-          : <span className={styles.CodeFilename}>{filename}</span>
-      )}
-      <pre className={styles.CodeBlock}>
-        <code className="hljs" dangerouslySetInnerHTML={{ __html: highlighted }} />
-      </pre>
-    </div>
-  );
 }
 
 /**
@@ -498,13 +410,16 @@ const ToolCallDetail = memo(function ToolCallDetail({ toolName, result }: ToolCa
   }
   return (
     <div className={styles.ToolCallDetail}>
-      <pre className={styles.ToolCallPre}>
-        {html ? (
-          <code className={`hljs language-${lang}`} dangerouslySetInnerHTML={{ __html: html }} />
-        ) : (
-          <code>{result.result_text}</code>
-        )}
-      </pre>
+      {result.media?.map((m) => <MediaView key={m.url} item={m} />)}
+      {(result.result_text || !result.media?.length) && (
+        <pre className={styles.ToolCallPre}>
+          {html ? (
+            <code className={`hljs language-${lang}`} dangerouslySetInnerHTML={{ __html: html }} />
+          ) : (
+            <code>{result.result_text}</code>
+          )}
+        </pre>
+      )}
       {result.truncated && (
         <div className={styles.ToolCallTruncated}>
           Output truncated{result.lines_total ? ` (${result.lines_total} lines total)` : ""}
@@ -729,16 +644,26 @@ function renderEntry(
       { id: "allow_always", label: "Allow for session", desc: "Don't ask again this session" },
       { id: "deny", label: "Deny", desc: "Cancel and let Claude try differently", danger: true },
     ];
+    const isPlan = p.tool_name === "ExitPlanMode";
+    const planLabels: Partial<Record<typeof choices[number]["id"], [string, string]>> = {
+      allow: ["Approve plan", "Start building it"],
+      deny: ["Keep planning", "Then tell Claude what to change"],
+    };
+    const offered = choices
+      .filter((c) => !p.choices || p.choices.includes(c.id))
+      .map((c) => (isPlan && planLabels[c.id] ? { ...c, label: planLabels[c.id]![0], desc: planLabels[c.id]![1] } : c));
     return (
       <div className={styles.MessageRow}>
         <span className={styles.SpeakerLabel}>Permission needed</span>
         <div className={classNames(styles.Bubble, styles.BubblePermission)}>
           <p className={styles.QuestionText}>
-            Claude wants to use <code className={styles.InlineCode}>{p.tool_name}</code>
+            {isPlan
+              ? p.choices?.includes("allow") ? "Claude has a plan ready." : "Claude has a plan ready. Approve it in the terminal."
+              : <>Claude wants to use <code className={styles.InlineCode}>{p.tool_name}</code></>}
           </p>
           {p.summary && <p className={styles.PermissionSummary}>{p.summary}</p>}
           <div className={styles.OptionList}>
-            {choices.map((c) => {
+            {offered.map((c) => {
               const isSelected = answered === c.id;
               const isDisabled = !!answered;
               return (
@@ -872,6 +797,15 @@ function renderEntry(
   if (entry.speaker === "code" || entry.speaker === "file") {
     return <CodeBlock code={entry.text} filename={entry.filename} language={entry.language} cwd={cwd} />;
   }
+  if (entry.speaker === "media" && entry.media) {
+    const names = entry.media.map((m) => m.name).join(", ");
+    return (
+      <div className={styles.MediaRow}>
+        {entry.text !== names && <p className={styles.MediaCaption}>{entry.text}</p>}
+        {entry.media.map((m) => <MediaView key={m.url + m.name} item={m} cwd={cwd} />)}
+      </div>
+    );
+  }
   if (entry.speaker === "image") {
     const dataUrl = `data:${entry.mimeType || 'image/jpeg'};base64,${entry.text}`;
     return (
@@ -900,35 +834,7 @@ function renderEntry(
         } : undefined}
       >
         {entry.speaker === "claude" ? (
-          <div className={styles.Markdown}>
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              urlTransform={(url) => {
-                const trimmed = (url || "").trim().toLowerCase();
-                if (/^(https?:|data:image\/|mailto:|tel:|vscode:|#|\/|\.\/|\.\.\/)/.test(trimmed)) {
-                  return url;
-                }
-                return "";
-              }}
-              components={{
-                a: ({ href, children }) => (
-                  <a href={href} target="_blank" rel="noopener noreferrer" className={styles.InlineLink}>
-                    {children}
-                  </a>
-                ),
-                code: ({ className, children, ...props }) => {
-                  const match = /language-(\w+)/.exec(className || "");
-                  const text = String(children).replace(/\n$/, "");
-                  if (match || text.includes("\n")) {
-                    return <CodeBlock code={text} language={match?.[1]} cwd={cwd} />;
-                  }
-                  return <code className={styles.InlineCode} {...props}>{children}</code>;
-                },
-              }}
-            >
-              {entry.text}
-            </ReactMarkdown>
-          </div>
+          <Markdown text={entry.text} cwd={cwd} />
         ) : (
           splitIntoParagraphs(entry.text).map((p, j) => (
             <p key={j} className={styles.Paragraph}>{linkify(p)}</p>

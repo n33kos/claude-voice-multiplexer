@@ -31,7 +31,7 @@ except (ValueError, OSError):
     pass
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, Response, Cookie, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import RELAY_HOST, RELAY_PORT, LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, AUTH_ENABLED, WHISPER_URL, KOKORO_URL, DAEMON_SECRET, ANTHROPIC_API_KEY, ANTHROPIC_API_URL
@@ -39,6 +39,7 @@ import auth
 from registry import SessionRegistry
 from bridge import BridgeHub
 from livekit_agent import RelayAgent
+import media
 from metadata_store import MetadataStore
 import mcp_tools
 from transcript_buffer import MAX_TRANSCRIPT_BUFFER, buffer_entry
@@ -1211,6 +1212,7 @@ def _mark_buffered(session_id: str, key: str, match: str, **fields) -> None:
 # runs out of time within seconds, one waiting on a request can wait minutes.
 _permission_answers: dict[str, str] = {}
 _permission_events: dict[str, asyncio.Event] = {}
+_plan_requests: set[str] = set()  # open prompts that approve a plan
 
 
 def _answer_permission(request_id: str, choice: str) -> None:
@@ -1412,9 +1414,23 @@ async def _bridge_event(session, ev: dict) -> None:
         text = ev.get("text") or ""
         if text.strip():
             message_id = ev.get("message_id") or None
-            await _notify_client_transcript(sid, "claude", text, **({"message_id": message_id} if message_id else {}))
+            shown = await asyncio.to_thread(media.embed_local_files, text, session.cwd)
+            await _notify_client_transcript(sid, "claude", shown, **({"message_id": message_id} if message_id else {}))
+            # `spoken` stands in where the text is for reading, such as a plan.
             if _agent:
-                await _agent.handle_claude_response(sid, text, message_id)
+                await _agent.handle_claude_response(sid, ev.get("spoken") or text, message_id)
+
+    elif kind == "media":
+        # Files Claude sent with its own SendUserFile tool.
+        items = [await asyncio.to_thread(media.add_file, p) for p in ev.get("paths") or []]
+        items = [item for item in items if item]
+        if items:
+            caption = ev.get("caption") or ""
+            await _notify_client_transcript(
+                sid, "media", caption or ", ".join(item["name"] for item in items), media=items,
+            )
+            if _agent and caption:
+                await _agent.handle_claude_response(sid, caption)
 
     elif kind == "user.prompt":
         # A prompt typed in the terminal; ones from vmux are already shown.
@@ -1431,6 +1447,14 @@ async def _bridge_event(session, ev: dict) -> None:
             )
 
     elif kind == "tool.end":
+        images = []
+        for image in ev.get("images") or []:
+            if image.get("path"):
+                item = await asyncio.to_thread(media.add_file, image["path"])
+            else:
+                item = await asyncio.to_thread(media.add_base64, image.get("data") or "", image.get("mime") or "image/png")
+            if item:
+                images.append(item)
         await _broadcast_json({
             "type": "tool_result",
             "session_id": sid,
@@ -1439,6 +1463,7 @@ async def _bridge_event(session, ev: dict) -> None:
             "result_text": ev.get("result_text") or "",
             "lines_total": int(ev.get("lines_total") or 0),
             "truncated": bool(ev.get("truncated")),
+            **({"media": images} if images else {}),
             "ts": time.time(),
         })
 
@@ -1467,6 +1492,7 @@ async def _bridge_event(session, ev: dict) -> None:
 
     elif kind == "permission.resolved":
         request_id = ev.get("request_id") or ""
+        _plan_requests.discard(request_id)
         _mark_buffered(sid, "permission", request_id, resolved=ev.get("decision") or "answered")
         await _broadcast_json({
             "type": "permission_resolved", "session_id": sid, "request_id": request_id,
@@ -1540,6 +1566,21 @@ _LANGUAGE_BY_SUFFIX = {
     ".xml": "xml", ".html": "html", ".css": "css", ".java": "java", ".go": "go", ".rs": "rust",
     ".rb": "ruby", ".php": "php", ".sh": "bash", ".c": "c", ".cpp": "cpp", ".sql": "sql",
 }
+
+
+@app.get(media.URL_PREFIX + "{name}")
+async def get_media(name: str, request: Request):
+    """A file or image Claude showed (see media.py)."""
+    _require_auth(request, "listen")
+    path = media.resolve(name)
+    if not path:
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(path, media_type=media.mime_for(name), headers={
+        # Claude's HTML runs without this origin's cookies or storage.
+        "Content-Security-Policy": "sandbox allow-scripts allow-popups",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=31536000, immutable",
+    })
 
 
 async def _broadcast_usage(session) -> None:
@@ -2300,6 +2341,9 @@ async def _post_permission_card(session_id: str, tool_name: str, summary: str, r
     session = await registry.get(session_id)
     if not session:
         return
+    is_plan = tool_name == "ExitPlanMode"
+    if is_plan and request_id:
+        _plan_requests.add(request_id)
     entry = {
         "type": "transcript",
         "speaker": "permission",
@@ -2311,6 +2355,8 @@ async def _post_permission_card(session_id: str, tool_name: str, summary: str, r
             "tool_name": tool_name,
             "summary": summary,
             **({"request_id": request_id} if request_id else {}),
+            # A plan can be approved from here only where vmux can reach the terminal.
+            **({"choices": ["allow", "deny"] if session.managed else ["deny"]} if is_plan else {}),
         },
     }
     await _broadcast_json(entry)
@@ -2886,12 +2932,21 @@ async def client_ws(ws: WebSocket):
                 bridged = connected_session_id and await registry.get(connected_session_id)
                 if bridged and bridged.has_bridge:
                     # The bridge holds the ask open and applies the answer.
-                    _answer_permission(data.get("request_id") or "", (data.get("choice") or "").strip())
+                    request_id = data.get("request_id") or ""
+                    choice = (data.get("choice") or "").strip()
+                    approves_plan = request_id in _plan_requests and choice != "deny"
+                    _plan_requests.discard(request_id)
+                    if approves_plan:
+                        # Claude Code takes a plan's approval only from its own
+                        # dialog, so let go of the ask and press the dialog's "Yes".
+                        choice = "terminal"
+                    _answer_permission(request_id, choice)
                     bridge_hub.send(connected_session_id, {
-                        "type": "permission.answer",
-                        "request_id": data.get("request_id") or "",
-                        "choice": (data.get("choice") or "").strip(),
+                        "type": "permission.answer", "request_id": request_id, "choice": choice,
                     })
+                    if approves_plan:
+                        await asyncio.sleep(0.3)
+                        await _daemon_ipc({"cmd": "send-keys", "session_id": connected_session_id, "keys": "1"})
                 elif connected_session_id:
                     choice = (data.get("choice") or "").strip()
                     if choice in ("allow", "allow_always"):

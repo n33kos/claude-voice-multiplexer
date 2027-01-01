@@ -6,6 +6,7 @@
  * pure so they can be tested without a socket and reused by any UI layer.
  */
 import type {
+  MediaItem,
   AgentState,
   AgentStatus,
   AskQuestion,
@@ -95,6 +96,7 @@ function transcriptEntryFrom(data: Msg): TranscriptEntry {
     timestamp: data.ts ? data.ts * 1000 : Date.now(),
     ...(data.filename ? { filename: data.filename } : {}),
     ...(data.language ? { language: data.language } : {}),
+    ...(data.media ? { media: data.media as MediaItem[] } : {}),
     ...(data.mime_type ? { mimeType: data.mime_type } : {}),
     ...(data.question ? { question: data.question as AskQuestion } : {}),
     ...(data.permission ? { permission: data.permission as PermissionRequest } : {}),
@@ -113,6 +115,7 @@ function syncEntryFrom(e: Msg): TranscriptEntry {
     timestamp: e.ts ? e.ts * 1000 : Date.now(),
     ...(e.filename ? { filename: e.filename } : {}),
     ...(e.language ? { language: e.language } : {}),
+    ...(e.media ? { media: e.media as MediaItem[] } : {}),
     ...(e.message_id ? { message_id: e.message_id } : {}),
   };
 }
@@ -193,7 +196,7 @@ export function reduceServerMessage(s: RelayState, data: Msg, now: number = Date
     case "transcript_sync": {
       const sessionId = data.session_id;
       const serverEntries = ((data.entries || []) as Msg[])
-        .filter((e) => e.speaker === "user" || e.speaker === "claude" || e.speaker === "code")
+        .filter((e) => ["user", "claude", "code", "media"].includes(e.speaker))
         .map(syncEntryFrom);
       if (serverEntries.length === 0) return s;
       return withTranscript(s, sessionId, mergeTranscriptLists(s.transcripts[sessionId] || [], serverEntries));
@@ -244,6 +247,7 @@ export function reduceServerMessage(s: RelayState, data: Msg, now: number = Date
         result_text: (data.result_text as string) || "",
         lines_total: (data.lines_total as number) || 0,
         truncated: !!data.truncated,
+        ...(data.media ? { media: data.media as MediaItem[] } : {}),
       };
       let changed = false;
       const updated = list.map((e) => {

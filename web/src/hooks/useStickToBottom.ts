@@ -50,9 +50,15 @@ export function useStickToBottom(
   // The user's own scrolling decides whether we follow.
   useEffect(() => {
     if (!el) return;
+    let lastTop = el.scrollTop;
     const onScroll = () => {
+      // Only moving up lets go.  An image loading above the fold also leaves the
+      // view short of the bottom, and its scroll event isn't the user's doing.
+      const movedUp = el.scrollTop < lastTop;
+      lastTop = el.scrollTop;
       const atBottom = distanceFromBottom(el) <= BOTTOM_SLACK_PX;
-      if (atBottom !== pinnedRef.current) setPinned(atBottom);
+      if (atBottom && !pinnedRef.current) setPinned(true);
+      else if (!atBottom && movedUp && pinnedRef.current) setPinned(false);
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => el.removeEventListener("scroll", onScroll);

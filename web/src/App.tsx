@@ -150,7 +150,8 @@ export default function App() {
           (e) =>
             e.speaker === "user" ||
             e.speaker === "claude" ||
-            e.speaker === "code",
+            e.speaker === "code" ||
+            e.speaker === "media",
         );
         if (hasContent) {
           setUnreadSessions((prev) => {

@@ -245,7 +245,8 @@ plugin reads it with `$.env.get` and registers as `managed: true/false`.
 Shipped as plugin 6.0.0 / daemon 4.2.0 / SDK 0.3.0. Where the build differs from the plan above:
 
 - **Permission holds wait on the relay.** A hook's own waiting counts against a 10-second budget; time inside a `$` call doesn't (up to 20 minutes on `tool.check`). So the bridge long-polls `GET /api/bridge/{id}/permission/{request_id}` while it holds a prompt, racing the terminal band's buttons.
-- **Images and files go by path.** `relay_image` / `relay_file` send the path; the relay (same machine) reads the file.
+- **Images and files need no tools (6.0.1).** The web app renders what Claude Code produces; see "Showing Code, Images and Files" in the README.
+- **Permissions hook `classic.PermissionRequest`, not `tool.check` (6.0.1).** `tool.check` runs before auto mode's classifier, so 6.0.0 asked the user about calls the classifier would have settled.
 - **AskUserQuestion skips the permission card**; its own question card covers it.
 - **Internal subagents stay quiet**: only subagents started through the Agent tool are announced.
 - **Voice path hardening found during testing**: transcription runs in a shielded task (a speaker disconnecting mid-utterance no longer loses it), and 48→16 kHz resampling is polyphase and off the event loop (an FFT resample of a long utterance could stall the relay for seconds).

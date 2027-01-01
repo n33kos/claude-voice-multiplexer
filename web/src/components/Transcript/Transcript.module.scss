@@ -443,7 +443,8 @@
   min-width: 0;
   width: 100%;
   border-radius: 0.5rem;
-  background-color: var(--color-surface-secondary, #1e1e1e);
+  background-color: #0d1117;
+  color: #c9d1d9;
   border: 1px solid var(--color-border, rgba(255, 255, 255, 0.08));
   overflow: hidden;
   box-sizing: border-box;
@@ -513,9 +514,10 @@ a.CodeFilename {
   line-height: 1.4;
   padding: 0.625rem 0.75rem;
   border-radius: 0.625rem;
-  background-color: var(--color-surface);
+  // The highlight theme is a dark one, so code sits on dark in both themes.
+  background-color: #0d1117;
   border: 1px solid var(--color-border);
-  color: var(--color-text);
+  color: #c9d1d9;
   max-width: 100%;
   overflow-x: hidden;
   white-space: pre-wrap;
@@ -541,6 +543,89 @@ a.CodeFilename {
   flex-direction: column;
   align-items: flex-start;
   max-width: 100%;
+}
+
+// Files and images Claude showed (MessageContent.tsx)
+.MediaRow {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.375rem;
+  max-width: 100%;
+}
+
+.MediaCaption {
+  margin: 0;
+  padding: 0 0.25rem;
+  font-size: 0.875rem;
+  color: var(--color-text);
+}
+
+.Media {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.MediaHeader {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.625rem;
+  padding: 0 0.25rem;
+  font-size: 0.7rem;
+  color: var(--color-text-muted);
+}
+
+.MediaName {
+  overflow-wrap: anywhere;
+}
+
+.MediaCode {
+  max-height: 50vh;
+  overflow: auto;
+  border-radius: 0.625rem;
+}
+
+.MediaText {
+  max-height: 50vh;
+  overflow: auto;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: 0.625rem;
+  background-color: var(--color-surface);
+  color: var(--color-text);
+}
+
+.MediaFrame {
+  width: 100%;
+  height: 50vh;
+  border: 1px solid var(--color-border);
+  border-radius: 0.625rem;
+  background: #fff;
+}
+
+.MediaNote {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+}
+
+.MarkdownBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.Markdown > .CodeBlockRow,
+.Markdown > .MarkdownBlock {
+  margin: 0.5rem 0;
+}
+
+.TableScroll {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .ImageFilename {
@@ -610,7 +695,7 @@ a.CodeFilename {
 .InlineLink {
   color: inherit;
   text-decoration: underline;
-  text-decoration-color: rgba(255, 255, 255, 0.35);
+  text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
   text-underline-offset: 2px;
 
   &:active {
@@ -653,13 +738,13 @@ a.CodeFilename {
   blockquote {
     margin: 0.5rem 0;
     padding: 0.1rem 0 0.1rem 0.75rem;
-    border-left: 2px solid rgba(255, 255, 255, 0.25);
-    color: rgba(255, 255, 255, 0.85);
+    border-left: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+    opacity: 0.85;
   }
 
   hr {
     border: none;
-    border-top: 1px solid rgba(255, 255, 255, 0.15);
+    border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
     margin: 0.75rem 0;
   }
 
@@ -669,13 +754,13 @@ a.CodeFilename {
     font-size: 0.9em;
 
     th, td {
-      border: 1px solid rgba(255, 255, 255, 0.18);
+      border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
       padding: 0.25rem 0.5rem;
       text-align: left;
     }
 
     th {
-      background: rgba(255, 255, 255, 0.05);
+      background: color-mix(in srgb, currentColor 6%, transparent);
       font-weight: 600;
     }
   }
@@ -686,7 +771,7 @@ a.CodeFilename {
   font-size: 0.9em;
   padding: 0.1em 0.3em;
   border-radius: 3px;
-  background: rgba(255, 255, 255, 0.1);
+  background: color-mix(in srgb, currentColor 12%, transparent);
 }
 
 // Text input bar
