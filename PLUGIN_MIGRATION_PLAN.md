@@ -246,6 +246,7 @@ Shipped as plugin 6.0.0 / daemon 4.2.0 / SDK 0.3.0. Where the build differs from
 
 - **Permission holds wait on the relay.** A hook's own waiting counts against a 10-second budget; time inside a `$` call doesn't (up to 20 minutes on `tool.check`). So the bridge long-polls `GET /api/bridge/{id}/permission/{request_id}` while it holds a prompt, racing the terminal band's buttons.
 - **Images and files need no tools (6.0.1).** The web app renders what Claude Code produces; see "Showing Code, Images and Files" in the README.
+- **Voice instructions live in the system prompt (6.0.2)**, added by a `prompt.compose` hook. A plugin's hooks don't hear prompts it submits itself, so attaching them in `prompt.submit` never reached spoken messages.
 - **Permissions hook `classic.PermissionRequest`, not `tool.check` (6.0.1).** `tool.check` runs before auto mode's classifier, so 6.0.0 asked the user about calls the classifier would have settled.
 - **AskUserQuestion skips the permission card**; its own question card covers it.
 - **Internal subagents stay quiet**: only subagents started through the Agent tool are announced.

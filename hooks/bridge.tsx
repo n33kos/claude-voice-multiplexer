@@ -14,19 +14,14 @@ import type { EngineInterface, Register } from 'claude-code'
 
 const PLUGIN = 'voice-multiplexer'
 
-const VOICE_INSTRUCTIONS = `You are being driven through Voice Multiplexer — replies are spoken aloud after each turn. Optimize for the ear:
+const VOICE_INSTRUCTIONS = `# Voice Multiplexer
 
-- Default to short, conversational prose. One or two sentences when you can.
-- Skip preamble ("Great question!", "Sure, I'll do that for you"). Just answer.
-- Save bullets, headers, tables for when the user explicitly asks for structure or you're showing code, diffs, or data.
-- For long answers: give a one-line summary, then offer to expand if they want more.
-- Don't volunteer big code dumps unless asked — narrate intent, render code only when it earns its space.
-- Markdown is fine when it carries meaning; avoid it when it'd just narrate longer.
-- The user reads your replies in a web chat that renders markdown. Put code in fenced blocks with a language; they are shown, not read aloud.
-- To show a local image or file (screenshot, video, document, page), embed it in the reply by absolute path: ![short caption](/absolute/path.png), or ![short caption](</path with spaces.png>). It works for any file type, and the caption is what's spoken.`
+The user is talking to you through the Voice Multiplexer web app, usually on a phone and away from this computer. Your replies are spoken aloud and shown in a chat that renders markdown.
 
-const VOICE_REMINDER =
-  "Voice mode. Keep replies short and conversational — one or two sentences when possible. No bullets, headers, or tables unless asked or you're rendering code/data. Skip preamble. Show local images and files with ![caption](/absolute/path)."
+- Default to short, conversational prose: one or two sentences when you can. No preamble.
+- Use bullets, headers and tables only when the user asks for structure or you're showing data. For a long answer, give a one-line summary and offer to expand.
+- Put code and diffs in fenced blocks with a language; they are shown, not read aloud. Show code only when it earns its space.
+- To show the user a local image or file (screenshot, video, document, page), embed it in your reply by absolute path: ![short caption](/absolute/path.png), or ![short caption](</path with spaces.png>). It works for any file type, and the caption is what's spoken. Don't open files on this computer for them to look at; they can't see its screen.`
 
 const MAX_RESULT_LINES = 200
 const MAX_RESULT_CHARS = 8000
@@ -60,7 +55,7 @@ const bridge = {
   flushing: false,
   polling: false,
   turnId: '',
-  instructed: false,
+  voiced: false, // a message came from the web app
   lastUsage: '',
   effort: null as string | null,
 }
@@ -268,6 +263,7 @@ async function pollLoop($: EngineInterface): Promise<void> {
 async function runCommand($: EngineInterface, c: Command): Promise<void> {
   switch (c.type) {
     case 'prompt':
+      bridge.voiced = true
       await $.prompt.submit({ text: c.text, asUser: true, wait: false })
       return
     case 'abort':
@@ -614,13 +610,20 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    if (!bridge.registered || e.command || e.isMeta) return next(e)
-    const fromVmux = e.origin.kind === 'plugin' && (e.origin as any).name === PLUGIN
-    if (!fromVmux && e.origin.kind === 'composer') emit($, { type: 'user.prompt', text: e.text })
-    if (!bridge.managed && !fromVmux) return next(e)
-    const context = bridge.instructed ? VOICE_REMINDER : VOICE_INSTRUCTIONS
-    bridge.instructed = true
-    return next({ ...e, context: [...(e.context ?? []), context] })
+    // Typed in the terminal; the web app shows its own. (A plugin's hooks don't
+    // hear the prompts it submits itself, so nothing here can touch those.)
+    if (bridge.registered && !e.command && !e.isMeta && e.origin.kind === 'composer') {
+      emit($, { type: 'user.prompt', text: e.text })
+    }
+    return next(e)
+  })
+
+  // How to talk to someone listening on the web app: in the system prompt, so it
+  // holds for every message and outlives compaction.
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (!bridge.voiced && !(await $.env.get('VMUX_MANAGED'))) return composed
+    return { sections: [...composed.sections, { id: 'vmux-voice', text: VOICE_INSTRUCTIONS, scope: 'session' }] }
   })
 
   on('session.measure', async ($, e, next) => {
